@@ -49,7 +49,11 @@ export interface BrowserPort {
     input: TaskInput,
     signal: AbortSignal,
   ): Promise<BrowserHandoff>;
-  focus(taskId: string, showtime: Showtime): Promise<void>;
+  focus(
+    taskId: string,
+    showtime: Showtime,
+    source?: TaskInput["source"],
+  ): Promise<void>;
   cancel(taskId: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -67,6 +71,9 @@ const SEAT_DOM_SELECTOR = [
 
 const SEAT_CONFLICT_PATTERN =
   /\b(seat.*(booked|taken|unavailable|reserved|locked|sold)|already\s+(booked|taken|reserved|sold)|no longer available|selection\s+(expired|failed))\b/i;
+
+const SEAT_LIMIT_PATTERN =
+  /\b(max(?:imum)?\s*(?:of\s*)?\d+\s*seats?|up\s+to\s+\d+\s*seats?|seat\s+limit|limit\s+of\s+\d+\s*seats?|cannot\s+select\s+more\s+than\s+\d+)\b/i;
 
 export function allowedBookingUrl(raw: string): string {
   const url = new URL(raw);
@@ -86,6 +93,42 @@ export function allowedBookingUrl(raw: string): string {
   )
     throw new Error("Unsupported cinema booking URL.");
   return url.href;
+}
+
+export function isSandboxBookingUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    return (
+      url.protocol === "http:" &&
+      !url.username &&
+      !url.password &&
+      url.hostname === "127.0.0.1" &&
+      url.pathname.startsWith("/demo-cinema/")
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isSandboxCheckoutUrl(raw: string): boolean {
+  if (!isSandboxBookingUrl(raw)) return false;
+  try {
+    return /^\/demo-cinema\/checkout(\/|\?|$)/i.test(new URL(raw).pathname);
+  } catch {
+    return false;
+  }
+}
+
+export function allowedBookingUrlForSource(
+  raw: string,
+  source?: TaskInput["source"],
+): string {
+  if (source === "sandbox") {
+    if (!isSandboxBookingUrl(raw))
+      throw new Error("Unsupported demo sandbox booking URL.");
+    return new URL(raw).href;
+  }
+  return allowedBookingUrl(raw);
 }
 
 function normalizeTargetSeats(input: TaskInput): string[] {
@@ -326,9 +369,52 @@ export class BrowserDriver implements BrowserPort {
     await this.raiseWindow(page);
   }
 
-  async focus(taskId: string, show: Showtime) {
+  private isPageOwnedByOtherTask(page: Page, taskId: string): boolean {
+    for (const [key, tracked] of this.pages) {
+      if (tracked === page && !key.startsWith(`${taskId}:`)) return true;
+    }
+    for (const [ownerId, tracked] of this.watchPages) {
+      if (tracked === page && ownerId !== taskId) return true;
+    }
+    return false;
+  }
+
+  private markPaymentPage(
+    taskId: string,
+    key: string,
+    page: Page,
+    previousPage?: Page,
+  ) {
+    this.preparePage(page);
+    this.pages.set(key, page);
+    this.paymentKeys.add(key);
+    const watched = this.watchPages.get(taskId);
+    if (watched && (watched === page || watched === previousPage)) {
+      this.watchPages.delete(taskId);
+      this.watchLoginAttempts.delete(taskId);
+    }
+  }
+
+  async focus(
+    taskId: string,
+    show: Showtime,
+    source?: TaskInput["source"],
+  ) {
     const key = `${taskId}:${show.id}`;
-    const existing = this.pages.get(key) || this.watchPages.get(taskId);
+    let existing = this.pages.get(key);
+    if (!existing || existing.isClosed()) {
+      for (const paymentKey of this.paymentKeys) {
+        if (!paymentKey.startsWith(`${taskId}:`)) continue;
+        const candidate = this.pages.get(paymentKey);
+        if (candidate && !candidate.isClosed()) {
+          existing = candidate;
+          break;
+        }
+      }
+    }
+    if (!existing || existing.isClosed()) {
+      existing = this.watchPages.get(taskId);
+    }
     if (existing && !existing.isClosed()) {
       await this.raiseWindow(existing);
       return;
@@ -337,7 +423,7 @@ export class BrowserDriver implements BrowserPort {
     const opened = await context.newPage();
     this.preparePage(opened);
     this.pages.set(key, opened);
-    await opened.goto(allowedBookingUrl(show.bookingUrl), {
+    await opened.goto(allowedBookingUrlForSource(show.bookingUrl, source), {
       waitUntil: "domcontentloaded",
       timeout: 30_000,
     });
@@ -370,7 +456,7 @@ export class BrowserDriver implements BrowserPort {
     signal: AbortSignal,
   ): Promise<PageRefreshResult> {
     const started = Date.now();
-    const url = allowedBookingUrl(targetUrl);
+    const url = allowedBookingUrlForSource(targetUrl, input.source);
     const targetSeats = normalizeTargetSeats(input);
     const exactOnly = input.exactSeatsOnly === true;
     const showId = extractShowIdFromUrl(url);
@@ -460,28 +546,30 @@ export class BrowserDriver implements BrowserPort {
         };
       }
 
-      const attempt = this.watchLoginAttempts.get(taskId) || {
-        submitted: false,
-      };
-      this.watchLoginAttempts.set(taskId, attempt);
-      const loginMessage = await handleCinemaLogin(
-        page,
-        this.options.credentials?.get(),
-        attempt,
-        signal,
-      );
-      if (loginMessage) {
-        return {
-          refreshedAt: new Date().toISOString(),
-          latencyMs: Date.now() - started,
-          url: page.url(),
-          pageReady: false,
-          dropDetected: false,
-          availableSeatCount: 0,
-          availableTargetSeats: [],
-          requiresUserAttention: true,
-          warning: loginMessage,
+      if (input.source !== "sandbox") {
+        const attempt = this.watchLoginAttempts.get(taskId) || {
+          submitted: false,
         };
+        this.watchLoginAttempts.set(taskId, attempt);
+        const loginMessage = await handleCinemaLogin(
+          page,
+          this.options.credentials?.get(),
+          attempt,
+          signal,
+        );
+        if (loginMessage) {
+          return {
+            refreshedAt: new Date().toISOString(),
+            latencyMs: Date.now() - started,
+            url: page.url(),
+            pageReady: false,
+            dropDetected: false,
+            availableSeatCount: 0,
+            availableTargetSeats: [],
+            requiresUserAttention: true,
+            warning: loginMessage,
+          };
+        }
       }
 
       // Brief bounded hydration check (stays well under 1s cadence).
@@ -579,13 +667,34 @@ export class BrowserDriver implements BrowserPort {
     signal.throwIfAborted();
     const targetSeats = normalizeTargetSeats(input);
     const exactOnly = input.exactSeatsOnly === true;
-    const url = allowedBookingUrl(show.bookingUrl);
+    const url = allowedBookingUrlForSource(show.bookingUrl, input.source);
     const context = await this.ensureContext();
     signal.throwIfAborted();
 
     const key = `${taskId}:${show.id}`;
     let page = this.pages.get(key);
     const previous = this.selections.get(key);
+
+    // Preserve an already-open individual payment gateway tab for this mission.
+    if (
+      page &&
+      !page.isClosed() &&
+      (this.paymentKeys.has(key) || isPaymentGatewayUrl(page.url())) &&
+      (isPaymentGatewayUrl(page.url()) ||
+        (input.source === "sandbox" && isSandboxCheckoutUrl(page.url())))
+    ) {
+      this.markPaymentPage(taskId, key, page);
+      await this.raiseWindow(page);
+      return {
+        status: "awaiting_payment",
+        message:
+          input.source === "sandbox"
+            ? "Demo seat selection was verified and the demo checkout page is open. Complete payment in your browser."
+            : "Your verified seats are ready and the payment gateway is open. Complete payment in your browser.",
+        url: page.url(),
+        selectedSeats: previous ? [...previous.labels] : [],
+      };
+    }
 
     if (
       input.openPaymentGateway &&
@@ -594,15 +703,27 @@ export class BrowserDriver implements BrowserPort {
       previous?.input === JSON.stringify(input) &&
       isCheckoutOrPaymentUrl(page.url())
     ) {
-      return this.gatewayHandoff(key, page, previous.labels, signal);
+      if (input.source === "sandbox" && isSandboxCheckoutUrl(page.url())) {
+        this.markPaymentPage(taskId, key, page);
+        await this.raiseWindow(page);
+        return {
+          status: "awaiting_payment",
+          message:
+            "Demo seat selection was verified and the demo checkout page is open. Complete payment in your browser.",
+          url: page.url(),
+          selectedSeats: [...previous.labels],
+        };
+      }
+      return this.gatewayHandoff(taskId, key, page, previous.labels, signal);
     }
 
-    // Reuse pre-warmed watch tab if it is already pointing at this show.
+    // Reuse this mission's own pre-warmed watch tab if it is pointing at this show and not owned elsewhere.
     const watch = this.watchPages.get(taskId);
-    if (!page || page.isClosed()) {
+    if (!page || page.isClosed() || this.isPageOwnedByOtherTask(page, taskId)) {
       if (
         watch &&
         !watch.isClosed() &&
+        !this.isPageOwnedByOtherTask(watch, taskId) &&
         !isCheckoutOrPaymentUrl(watch.url()) &&
         watch.url().includes(`/shows/${show.id}/seats`)
       ) {
@@ -738,12 +859,15 @@ export class BrowserDriver implements BrowserPort {
       );
 
     const loginAttempt: LoginAttempt = { submitted: false };
-    const loginMessage = await handleCinemaLogin(
-      page,
-      this.options.credentials?.get(),
-      loginAttempt,
-      signal,
-    );
+    const loginMessage =
+      input.source === "sandbox"
+        ? undefined
+        : await handleCinemaLogin(
+            page,
+            this.options.credentials?.get(),
+            loginAttempt,
+            signal,
+          );
     if (loginMessage) {
       return userHandoff(loginMessage, [], {
         reason: /OTP or CAPTCHA/i.test(loginMessage)
@@ -789,12 +913,43 @@ export class BrowserDriver implements BrowserPort {
         liveSeats.some((seat) => input.allowedRows.includes(seat.row))
       );
     };
-    const hydrationMs =
-      liveSeats.length > 0 && targetSeats.length > 0 ? 1500 : 5000;
-    const hydrationDeadline = Date.now() + hydrationMs;
-    while (!rowsReady() && Date.now() < hydrationDeadline) {
-      await abortableDelay(100, signal);
-      liveSeats = await page.evaluate(readLiveSeats);
+    const hydrationDeadline = Date.now() + 3000;
+    const missingRowDeadline = Date.now() + 1500;
+    let stableReads = 0;
+    let previousCount = liveSeats.length;
+    let previousAvailable = liveSeats.filter(
+      (s) => s.status === "available",
+    ).length;
+
+    while (Date.now() < hydrationDeadline) {
+      const ready = rowsReady();
+      if (ready && liveSeats.length > 0 && stableReads >= 1) {
+        break;
+      }
+      if (
+        !ready &&
+        liveSeats.length > 0 &&
+        stableReads >= 2 &&
+        Date.now() >= missingRowDeadline
+      ) {
+        break;
+      }
+      await abortableDelay(150, signal);
+      liveSeats = await page.evaluate(readLiveSeats).catch(() => []);
+      const currentAvailable = liveSeats.filter(
+        (s) => s.status === "available",
+      ).length;
+      if (
+        liveSeats.length > 0 &&
+        liveSeats.length === previousCount &&
+        currentAvailable === previousAvailable
+      ) {
+        stableReads++;
+      } else {
+        stableReads = 0;
+        previousCount = liveSeats.length;
+        previousAvailable = currentAvailable;
+      }
     }
     signal.throwIfAborted();
 
@@ -877,6 +1032,7 @@ export class BrowserDriver implements BrowserPort {
     // cleanly fall back to best contiguous block when exactSeatsOnly is false.
     if (
       !attemptResult.ok &&
+      !attemptResult.seatLimitExceeded &&
       attemptResult.rollbackVerified !== false &&
       usingExactTarget &&
       !exactOnly
@@ -915,6 +1071,13 @@ export class BrowserDriver implements BrowserPort {
     signal.throwIfAborted();
     if (!attemptResult.ok) {
       this.selections.delete(key);
+      if (attemptResult.seatLimitExceeded) {
+        return userHandoff(
+          "Star Cineplex allows a maximum of 10 seats per booking. Reduce seats to 10 or split into 2 simultaneous missions.",
+          [],
+          { retryable: false, reason: "checkout_blocked" },
+        );
+      }
       const reason: HandoffReason = attemptResult.stolen
         ? "seat_stolen_mid_click"
         : "exact_seats_unavailable";
@@ -992,14 +1155,15 @@ export class BrowserDriver implements BrowserPort {
         }
       }
 
-      const checkoutLogin = isPaymentGatewayUrl(page.url())
-        ? undefined
-        : await handleCinemaLogin(
-            page,
-            this.options.credentials?.get(),
-            loginAttempt,
-            signal,
-          );
+      const checkoutLogin =
+        input.source === "sandbox" || isPaymentGatewayUrl(page.url())
+          ? undefined
+          : await handleCinemaLogin(
+              page,
+              this.options.credentials?.get(),
+              loginAttempt,
+              signal,
+            );
       if (checkoutLogin) {
         return userHandoff(checkoutLogin, labels, {
           reason: /OTP or CAPTCHA/i.test(checkoutLogin)
@@ -1033,14 +1197,15 @@ export class BrowserDriver implements BrowserPort {
     }
 
     signal.throwIfAborted();
-    const finalLogin = isPaymentGatewayUrl(page.url())
-      ? undefined
-      : await handleCinemaLogin(
-          page,
-          this.options.credentials?.get(),
-          loginAttempt,
-          signal,
-        );
+    const finalLogin =
+      input.source === "sandbox" || isPaymentGatewayUrl(page.url())
+        ? undefined
+        : await handleCinemaLogin(
+            page,
+            this.options.credentials?.get(),
+            loginAttempt,
+            signal,
+          );
     if (finalLogin) {
       return userHandoff(finalLogin, labels, {
         reason: /OTP or CAPTCHA/i.test(finalLogin)
@@ -1049,11 +1214,30 @@ export class BrowserDriver implements BrowserPort {
       });
     }
 
+    if (input.source === "sandbox" && isSandboxCheckoutUrl(page.url())) {
+      this.markPaymentPage(taskId, key, page);
+      await this.raiseWindow(page);
+      return {
+        status: "awaiting_payment",
+        message:
+          "Demo seat selection was verified and the demo checkout page is open. Complete payment in your browser.",
+        url: page.url(),
+        selectedSeats: labels,
+      };
+    }
+
     if (input.openPaymentGateway)
-      return this.gatewayHandoff(key, page, labels, signal, loginAttempt);
+      return this.gatewayHandoff(
+        taskId,
+        key,
+        page,
+        labels,
+        signal,
+        loginAttempt,
+      );
 
     if (isCheckoutOrPaymentUrl(page.url())) {
-      this.paymentKeys.add(key);
+      this.markPaymentPage(taskId, key, page);
       await this.raiseWindow(page);
       return {
         status: "awaiting_payment",
@@ -1087,6 +1271,7 @@ export class BrowserDriver implements BrowserPort {
   }
 
   private async gatewayHandoff(
+    taskId: string,
     key: string,
     page: Page,
     labels: string[],
@@ -1101,7 +1286,15 @@ export class BrowserDriver implements BrowserPort {
     );
     this.preparePage(result.page);
     this.pages.set(key, result.page);
-    if (result.ready) this.paymentKeys.add(key);
+    if (result.ready) {
+      this.markPaymentPage(taskId, key, result.page, page);
+    } else if (isCheckoutOrPaymentUrl(result.page.url())) {
+      const watched = this.watchPages.get(taskId);
+      if (watched && (watched === result.page || watched === page)) {
+        this.watchPages.delete(taskId);
+        this.watchLoginAttempts.delete(taskId);
+      }
+    }
     await this.raiseWindow(result.page);
     return {
       status: result.ready ? "awaiting_payment" : "awaiting_user",
@@ -1284,13 +1477,11 @@ function pickFallbackSeats(
     },
     {
       excludeLabels,
-      allowedRows: input.allowedRows,
     },
   );
   const domHasCategories = liveSeats.some((seat) => !!seat.category);
   const blocks = eligibleBlocks(map, {
     ...input,
-    allowedRows: [],
     targetSeats: undefined,
     exactSeatsOnly: false,
     preferredCategory: domHasCategories ? input.preferredCategory : "any",
@@ -1324,7 +1515,9 @@ function pickFallbackSeats(
         }
       }
     }
-    const blockInTargetRow = blocks.find((b) => targetRows.has(b.row));
+    const blockInTargetRow = blocks.find((b) =>
+      targetRows.has(b.row.split(":")[0]),
+    );
     if (blockInTargetRow) {
       return selectOptimalSeats(blockInTargetRow, input.requiredSeats);
     }
@@ -1449,6 +1642,7 @@ async function clickAndVerifySeats(
       ok: false;
       failedLabel?: string;
       stolen: boolean;
+      seatLimitExceeded?: boolean;
       changed?: boolean;
       rollbackVerified?: boolean;
     }
@@ -1484,6 +1678,7 @@ async function clickAndVerifySeats(
 
     let accepted = false;
     let stolen = false;
+    let seatLimitExceeded = false;
     for (let attempt = 0; attempt < 2 && !accepted; attempt++) {
       signal.throwIfAborted();
       if (attempt > 0) {
@@ -1527,11 +1722,19 @@ async function clickAndVerifySeats(
         accepted = true;
         break;
       }
+      if (await detectSeatLimitAlert(page)) {
+        seatLimitExceeded = true;
+        break;
+      }
       if (
         (check.seat && check.seat.status === "occupied") ||
         (await detectSeatConflictAlert(page))
       ) {
         stolen = true;
+        break;
+      }
+      if (labels.length >= 10) {
+        seatLimitExceeded = true;
         break;
       }
     }
@@ -1543,6 +1746,7 @@ async function clickAndVerifySeats(
         ok: false,
         failedLabel: seat.label,
         stolen,
+        seatLimitExceeded,
         rollbackVerified,
       };
     }
@@ -1590,6 +1794,22 @@ async function detectSeatConflictAlert(page: Page): Promise<string | undefined> 
     const text = (await alerts.nth(i).innerText().catch(() => "")).trim();
     if (text && SEAT_CONFLICT_PATTERN.test(text)) {
       return text.slice(0, 140);
+    }
+  }
+  return undefined;
+}
+
+async function detectSeatLimitAlert(page: Page): Promise<string | undefined> {
+  const alerts = page
+    .locator(
+      '[role="alert"], [role="alertdialog"], [role="status"], .toast, .toast-error, .alert-danger, .alert-warning, [data-sonner-toast]',
+    )
+    .filter({ visible: true });
+  const count = await alerts.count().catch(() => 0);
+  for (let i = 0; i < Math.min(count, 6); i++) {
+    const text = (await alerts.nth(i).innerText().catch(() => "")).trim();
+    if (text && SEAT_LIMIT_PATTERN.test(text)) {
+      return text.slice(0, 160);
     }
   }
   return undefined;

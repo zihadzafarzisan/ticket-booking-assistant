@@ -52,7 +52,7 @@ export interface TaskInput {
   targetDate: string;
   requiredSeats: number;
   mode: "instant" | "monitor";
-  source: "live" | "demo";
+  source: "live" | "demo" | "sandbox";
   intervalSeconds: number;
   scheduledAt?: string;
   allowedRows: string[];
@@ -65,6 +65,7 @@ export interface TaskInput {
   autoReserve: boolean;
   targetSeats?: string[];
   exactSeatsOnly?: boolean;
+  allowRowFallback?: boolean;
   refreshBrowserPage?: boolean;
   preferredHall?: string;
   preferredShowtime?: string;
@@ -123,6 +124,48 @@ export interface CredentialStatus {
   email: string;
   remembered: boolean;
   canRemember: boolean;
+}
+export interface NotifierStatus {
+  enabled: boolean;
+  desktop: boolean;
+  sound: boolean;
+  webhookConfigured: boolean;
+  webhookHost: string;
+  telegramConfigured: boolean;
+  telegramChatId: string;
+  lastSentAt?: string;
+  lastEvent?: string;
+  lastChannels?: string[];
+  lastError?: string;
+}
+export interface DemoSandboxSeat {
+  label: string;
+  row: string;
+  number: number;
+  status: "locked" | "available" | "occupied" | "selected" | "booked";
+}
+export interface DemoSandboxState {
+  showId: string;
+  movieId: string;
+  movieTitle: string;
+  date: string;
+  time: string;
+  branchName: string;
+  hallName: string;
+  price: number;
+  released: boolean;
+  releasedAt?: string;
+  occupiedSeats: string[];
+  selectedSeats: string[];
+  bookedSeats: string[];
+  checkoutReached: boolean;
+  checkoutAt?: string;
+  pageUrl: string;
+  checkoutUrl: string;
+  activeTaskId?: string;
+  rows: string[];
+  seatsPerRow: number;
+  seats: DemoSandboxSeat[];
 }
 export interface Snapshot {
   tasks: BotTask[];
@@ -186,7 +229,7 @@ export function validateTask(value: unknown): TaskInput {
   )
     throw new Error("Choose between 1 and 50 seats.");
   const intervalSeconds =
-    v.intervalSeconds === undefined ? 1 : Number(v.intervalSeconds);
+    v.intervalSeconds === undefined ? 2 : Number(v.intervalSeconds);
   if (
     !Number.isFinite(intervalSeconds) ||
     intervalSeconds < 1 ||
@@ -226,6 +269,7 @@ export function validateTask(value: unknown): TaskInput {
     "autoReserve",
     "openPaymentGateway",
     "exactSeatsOnly",
+    "allowRowFallback",
     "refreshBrowserPage",
   ])
     if (v[key] !== undefined && typeof v[key] !== "boolean")
@@ -247,10 +291,10 @@ export function validateTask(value: unknown): TaskInput {
   )
     throw new Error("Preferred showtime must be in HH:MM 24-hour format.");
   const mode = choices("mode", ["instant", "monitor"], "instant");
-  const source = choices("source", ["live", "demo"], "live");
+  const source = choices("source", ["live", "demo", "sandbox"], "live");
   const refreshBrowserPage =
     v.refreshBrowserPage === undefined
-      ? mode === "monitor" && source === "live"
+      ? mode === "monitor" && source !== "demo"
       : v.refreshBrowserPage === true;
   return {
     targetMovieId,
@@ -295,6 +339,7 @@ export function validateTask(value: unknown): TaskInput {
     autoReserve: v.autoReserve !== false,
     ...(targetSeats.length ? { targetSeats } : {}),
     exactSeatsOnly,
+    allowRowFallback: v.allowRowFallback !== false,
     refreshBrowserPage,
     ...(preferredHall ? { preferredHall } : {}),
     ...(preferredShowtime ? { preferredShowtime } : {}),

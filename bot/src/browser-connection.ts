@@ -6,6 +6,114 @@ import { homedir } from "node:os";
 
 const browserPath = /^\/devtools\/browser(?:\/[a-zA-Z0-9-]+)?$/;
 class BrowserUnavailableError extends Error {}
+class IncognitoOnlyError extends Error {}
+
+export async function selectRegularContext(
+  browser: Browser,
+): Promise<BrowserContext | undefined> {
+  const contexts = browser.contexts?.() || [];
+  if (!contexts.length) return undefined;
+
+  const newBrowserCdp = (
+    browser as unknown as {
+      newBrowserCDPSession?: () => Promise<{
+        send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+        detach(): Promise<void>;
+      }>;
+    }
+  ).newBrowserCDPSession;
+  if (typeof newBrowserCdp !== "function") {
+    return contexts[0];
+  }
+
+  let cdp:
+    | {
+        send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+        detach(): Promise<void>;
+      }
+    | undefined;
+  let incognitoIds = new Set<string>();
+  let defaultContextId: string | undefined;
+
+  try {
+    cdp = await newBrowserCdp.call(browser);
+    const ctxResp = (await cdp.send("Target.getBrowserContexts")) as {
+      browserContextIds?: string[];
+      defaultBrowserContextId?: string;
+    };
+    defaultContextId = ctxResp?.defaultBrowserContextId || undefined;
+    incognitoIds = new Set(
+      (ctxResp?.browserContextIds || []).filter(
+        (id): id is string =>
+          typeof id === "string" && id.length > 0 && id !== defaultContextId,
+      ),
+    );
+    // Query targets too so we verify browser CDP responsiveness.
+    await cdp.send("Target.getTargets").catch(() => undefined);
+  } catch {
+    return contexts[0];
+  } finally {
+    await cdp?.detach().catch(() => {});
+  }
+
+  if (incognitoIds.size === 0) {
+    return contexts[0];
+  }
+
+  let confirmedRegular: BrowserContext | undefined;
+  let unknownCandidate: BrowserContext | undefined;
+  let confirmedIncognitoCount = 0;
+
+  for (const ctx of contexts) {
+    const pages = typeof ctx.pages === "function" ? ctx.pages() : [];
+    const activePage = pages.find((p) => !p.isClosed?.()) || pages[0];
+    if (activePage && typeof ctx.newCDPSession === "function") {
+      let pageCdp:
+        | {
+            send(
+              method: string,
+              params?: Record<string, unknown>,
+            ): Promise<unknown>;
+            detach(): Promise<void>;
+          }
+        | undefined;
+      try {
+        pageCdp = await ctx.newCDPSession(activePage);
+        const info = (await pageCdp.send("Target.getTargetInfo")) as {
+          targetInfo?: { browserContextId?: string };
+        };
+        const bcId = info?.targetInfo?.browserContextId;
+        if (bcId && incognitoIds.has(bcId)) {
+          confirmedIncognitoCount++;
+          continue;
+        }
+        confirmedRegular = ctx;
+        break;
+      } catch {
+        if (!unknownCandidate) unknownCandidate = ctx;
+      } finally {
+        await pageCdp?.detach().catch(() => {});
+      }
+    } else {
+      const internalId = (ctx as unknown as { _browserContextId?: string })
+        ._browserContextId;
+      if (internalId && incognitoIds.has(internalId)) {
+        confirmedIncognitoCount++;
+        continue;
+      }
+      if (!unknownCandidate) unknownCandidate = ctx;
+    }
+  }
+
+  if (confirmedRegular) return confirmedRegular;
+  if (unknownCandidate) return unknownCandidate;
+  if (confirmedIncognitoCount === contexts.length) {
+    throw new IncognitoOnlyError(
+      "Only an Incognito browser window is open. Open a regular Chrome window (not Incognito) or choose Open regular browser in Settings.",
+    );
+  }
+  return contexts[0];
+}
 
 export function validateBrowserEndpoint(raw: unknown): string {
   let url: URL;
@@ -91,7 +199,7 @@ export class BrowserConnection {
   }
   private async attach(): Promise<BrowserContext> {
     if (this.browser?.isConnected()) {
-      const existing = this.browser.contexts()[0];
+      const existing = await selectRegularContext(this.browser);
       if (existing) return existing;
     }
     if (this.pending) return this.pending;
@@ -183,9 +291,15 @@ export class BrowserConnection {
           : "The browser is running but its debugging connection failed. Check the address in Settings; no additional browser was opened.",
       );
     }
-    const context = browser.contexts()[0];
+    let context: BrowserContext | undefined;
+    try {
+      context = await selectRegularContext(browser);
+    } catch (error) {
+      await browser.close().catch(() => {});
+      throw error;
+    }
     if (!context) {
-      await browser.close();
+      await browser.close().catch(() => {});
       throw new Error("The browser has no regular session to connect to.");
     }
     this.browser = browser;
@@ -268,6 +382,7 @@ export class BrowserConnection {
     await mkdir(profile, { recursive: true });
     const args = [
       `--user-data-dir=${profile}`,
+      "--profile-directory=Default",
       `--remote-debugging-port=${new URL(this.endpoint).port}`,
       "--remote-debugging-address=127.0.0.1",
       "--no-first-run",

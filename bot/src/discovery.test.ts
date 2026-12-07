@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { DiscoveryService, eligibleBlocks } from "./discovery";
+import {
+  DiscoveryService,
+  eligibleBlocks,
+  progressiveFallbackRows,
+} from "./discovery";
 import {
   DemoAdapter,
   StarCineplexAdapter,
@@ -493,6 +497,107 @@ describe("standalone discovery", () => {
         },
         new AbortController().signal,
       ),
+    ).toEqual([]);
+  });
+
+  it("progressively falls back up to 3 nearby subsequent rows (E -> F -> G -> H) and never jumps to distant rows like S or front row A", () => {
+    expect(
+      progressiveFallbackRows(["A", "B", "C", "D", "E", "F", "G", "H"], ["E"]),
+    ).toEqual(["F", "G", "H"]);
+
+    expect(
+      progressiveFallbackRows(
+        ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "S"],
+        ["G", "H"],
+      ),
+    ).toEqual(["I", "J", "K"]);
+
+    // Skipped cinema letter I still checks at most 3 nearby rows (J, K, L) and never Row S
+    expect(
+      progressiveFallbackRows(
+        ["A", "G", "H", "J", "K", "L", "M", "S"],
+        ["G", "H"],
+      ),
+    ).toEqual(["J", "K", "L"]);
+
+    // Even in a sparse map with only G, H, S, never jump 11 letters to Row S
+    expect(progressiveFallbackRows(["G", "H", "S"], ["G", "H"])).toEqual([]);
+
+    const buildMap = (occupiedRows: string[]): SeatMap => {
+      const occupied = new Set(occupiedRows);
+      const rows = new Map(
+        ["A", "D", "E", "F", "G", "H", "I", "J", "K", "S"].map((row) => [
+          row,
+          Array.from(
+            { length: row === "S" ? 16 : 6 },
+            (_, idx) => ({
+              id: `${row}${idx + 1}`,
+              row,
+              number: idx + 1,
+              label: `${row}${idx + 1}`,
+              status: occupied.has(row)
+                ? ("occupied" as const)
+                : ("available" as const),
+            }),
+          ),
+        ]),
+      );
+      return {
+        rows,
+        blocks: [],
+        cinemaId: "star-cineplex",
+        movieId: "m1",
+        showtimeId: "s1",
+        hallName: "Hall 1",
+        screenType: "2d",
+        totalSeats: 70,
+        availableSeats: 70,
+        fetchedAt: new Date(),
+      };
+    };
+
+    const rowEInput = {
+      ...input(),
+      allowedRows: ["E"],
+      requiredSeats: 2,
+      exactSeatsOnly: false,
+    };
+
+    // Row E free -> picks E
+    expect(eligibleBlocks(buildMap([]), rowEInput)[0]?.row).toBe("E");
+
+    // Row E full -> falls back to F
+    expect(eligibleBlocks(buildMap(["E"]), rowEInput)[0]?.row).toBe("F");
+
+    // Rows E & F full -> falls back to G
+    expect(eligibleBlocks(buildMap(["E", "F"]), rowEInput)[0]?.row).toBe("G");
+
+    // Rows E, F, G full -> falls back to H (3rd nearby row)
+    expect(eligibleBlocks(buildMap(["E", "F", "G"]), rowEInput)[0]?.row).toBe(
+      "H",
+    );
+
+    // Rows E, F, G, H all full -> does NOT jump to Row I/S or backward to D/A
+    expect(
+      eligibleBlocks(buildMap(["E", "F", "G", "H"]), rowEInput),
+    ).toEqual([]);
+
+    // Centrepoint regression: ["G", "H"] with 14 seats required must NEVER jump to Row S (16 seats)
+    expect(
+      eligibleBlocks(buildMap([]), {
+        ...input(),
+        allowedRows: ["G", "H"],
+        requiredSeats: 14,
+        exactSeatsOnly: false,
+      }),
+    ).toEqual([]);
+
+    // Explicit allowRowFallback: false enforces strict row match
+    expect(
+      eligibleBlocks(buildMap(["E"]), {
+        ...rowEInput,
+        allowRowFallback: false,
+      }),
     ).toEqual([]);
   });
 });

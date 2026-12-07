@@ -56,6 +56,16 @@ export async function handleCinemaLogin(
     .first();
   // On SPA redirects to /login, wait briefly for login inputs or challenges to hydrate.
   if (isLoginPath && !(await password.count()) && !(await challenge.count())) {
+    const emailLoginToggle = page
+      .getByRole("button", {
+        name: /^(?:sign\s*in|log\s*in|continue)\s+with\s+email\b/i,
+      })
+      .filter({ visible: true })
+      .first();
+    if (await emailLoginToggle.count().catch(() => 0)) {
+      await emailLoginToggle.click({ timeout: 2000 }).catch(() => {});
+      signal.throwIfAborted();
+    }
     await page
       .locator(
         'input[type="password"], input[type="email"], input[type="tel"], input[autocomplete="one-time-code"], input[name*="otp" i], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], [data-sitekey]',
@@ -70,6 +80,9 @@ export async function handleCinemaLogin(
   if (!(await password.count())) {
     if (isLoginPath)
       return "The cinema requires login on this page. Sign in in your browser, then retry.";
+    // Confirmed logged-in on a non-login page with no password prompt:
+    // reset submitted so a later session expiry auto-relogins cleanly.
+    attempt.submitted = false;
     return undefined;
   }
   if (!credentials)
@@ -81,13 +94,13 @@ export async function handleCinemaLogin(
   const scope = hasForm ? form : page.locator("body");
   const email = scope
     .locator(
-      'input[type="email"], input[autocomplete="username"], input[name="email"], input[name="username"], input[name="identifier"], input[type="text"][name*="email" i], input[type="text"][placeholder*="email" i]',
+      'input[type="email"], input[autocomplete="username"], input[autocomplete="email"], input[name="email"], input[name="username"], input[name="identifier"], input[type="text"][name*="email" i], input[type="text"][name*="user" i], input[type="text"][name*="login" i], input[type="text"][id*="email" i], input[type="text"][placeholder*="email" i], input[type="text"][placeholder*="gmail" i], input[aria-label*="email" i]',
     )
     .filter({ visible: true })
     .first();
   const namedSubmit = scope
     .getByRole("button", {
-      name: /^(sign\s*in|log\s*in|login|continue)(\s+to\s+.*)?$/i,
+      name: /^(sign\s*in|log\s*in|login|continue|submit)(\s+to\s+.*)?$/i,
     })
     .filter({ visible: true })
     .first();

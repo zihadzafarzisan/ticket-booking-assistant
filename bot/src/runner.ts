@@ -173,7 +173,9 @@ export class BotRunner {
       task,
       input.source === "demo"
         ? "Demo task created. No cinema booking will be made."
-        : "Task created.",
+        : input.source === "sandbox"
+          ? "Demo sandbox drop task created."
+          : "Task created.",
     );
     await this.persist();
     this.schedule(task, 50);
@@ -337,7 +339,7 @@ export class BotRunner {
       const refreshPage = this.browser.refreshPage?.bind(this.browser);
       const canRefreshPage =
         task.input.mode === "monitor" &&
-        task.input.source === "live" &&
+        (task.input.source === "live" || task.input.source === "sandbox") &&
         task.input.refreshBrowserPage !== false &&
         Boolean(refreshPage);
       const primaryShow = results[0]?.showtime;
@@ -442,7 +444,10 @@ export class BotRunner {
         );
         task.status = "awaiting_user";
         await this.persist();
-        if (task.input.autoReserve && task.input.source === "live") {
+        if (
+          task.input.autoReserve &&
+          (task.input.source === "live" || task.input.source === "sandbox")
+        ) {
           retryableReserveMiss = await this.reserveResults(
             task,
             undefined,
@@ -759,7 +764,7 @@ export class BotRunner {
     const result = task.results.find((r) => r.key === key);
     if (!result || result.simulated)
       throw new Error("A live booking option is required.");
-    await this.browser.focus(id, result.showtime);
+    await this.browser.focus(id, result.showtime, task.input.source);
     this.emit();
   }
   async shutdown() {

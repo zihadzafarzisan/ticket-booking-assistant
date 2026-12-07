@@ -1,0 +1,288 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { chromium } from "playwright";
+import { isPaymentGatewayUrl, openPaymentGateway } from "./payment-handoff";
+import { BrowserDriver } from "./browser";
+import { validateTask } from "./contracts";
+import type { Showtime } from "../../packages/core/src";
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length) {
+    const fn = cleanups.pop();
+    if (fn) await fn().catch(() => {});
+  }
+});
+
+describe("isPaymentGatewayUrl allowlist", () => {
+  it("accepts all supported Star Cineplex Bangladesh HTTPS payment gateway hosts", () => {
+    const allowed = [
+      "https://securepay.sslcommerz.com/gwprocess/v4/gw.php?tx=1",
+      "https://pay.sslcommerz.com/session/abc",
+      "https://epay.sslcommerz.com/gw/order-1",
+      "https://sandbox.sslcommerz.com/gwprocess/v4/gw.php",
+      "https://sandbox-gw.sslcommerz.com/pay",
+      "https://tokenized.pay.bka.sh/v1/payment",
+      "https://checkout.pay.bka.sh/v1/checkout",
+      "https://shop.bkash.com/star-cineplex/pay",
+      "https://payment.mynagad.com/checkout/123",
+      "https://api.mynagad.com/payment/456",
+    ];
+    for (const url of allowed) {
+      expect(isPaymentGatewayUrl(url), url).toBe(true);
+    }
+  });
+
+  it("rejects attacker domains, non-HTTPS URLs, and URLs with credentials", () => {
+    const blocked = [
+      "https://securepay.sslcommerz.com.attacker.example/pay",
+      "https://checkout.pay.bka.sh.evil.com/pay",
+      "https://payment.mynagad.com.phish.test/pay",
+      "http://securepay.sslcommerz.com/gwprocess/v4/gw.php",
+      "https://user:pass@securepay.sslcommerz.com/pay",
+      "https://evil.example.com/checkout",
+      "https://starcineplex.com/checkout",
+      "not-a-url",
+    ];
+    for (const url of blocked) {
+      expect(isPaymentGatewayUrl(url), url).toBe(false);
+    }
+  });
+});
+
+describe("openPaymentGateway hydration and safety", () => {
+  it("waits for client-hydrated checkout gateway buttons (e.g. Pay with SSLCommerz) and never clicks generic Pay now", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cinebot-gw-hydrate-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const context = await chromium.launchPersistentContext(
+      join(dir, "profile"),
+      { headless: true },
+    );
+    cleanups.push(() => context.close());
+
+    const gatewayUrl = "https://epay.sslcommerz.com/gw/hydrated-order-1";
+    await context.route("https://starcineplex.com/**", (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === "/checkout-hydrated") {
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body>
+            <div id="root"><div role="progressbar" aria-busy="true">Loading checkout...</div></div>
+            <script>
+              setTimeout(() => {
+                document.getElementById("root").innerHTML =
+                  '<button onclick="location.href=\\'${gatewayUrl}\\'">Pay with SSLCommerz</button>';
+              }, 350);
+            </script>
+          </body></html>`,
+        });
+      }
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<!doctype html><html><body><button onclick="window.charged=true">Pay now</button></body></html>',
+      });
+    });
+    await context.route("https://epay.sslcommerz.com/**", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: '<h1>SSLCommerz Gateway</h1><button onclick="window.paymentSubmitted=true">Pay now</button>',
+      }),
+    );
+
+    const page = await context.newPage();
+    await page.goto("https://starcineplex.com/checkout-hydrated");
+    // Path must be /checkout or /payment; let's test /checkout directly
+    const hydratedPage = await context.newPage();
+    await context.route("https://starcineplex.com/checkout", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html><body>
+          <div id="root"><div role="progressbar" aria-busy="true">Loading checkout...</div></div>
+          <script>
+            setTimeout(() => {
+              document.getElementById("root").innerHTML =
+                '<button onclick="location.href=\\'${gatewayUrl}\\'">Pay with SSLCommerz</button>';
+            }, 350);
+          </script>
+        </body></html>`,
+      }),
+    );
+    await hydratedPage.goto("https://starcineplex.com/checkout");
+    const result = await openPaymentGateway(
+      hydratedPage,
+      undefined,
+      { submitted: false },
+      new AbortController().signal,
+    );
+    expect(result.ready).toBe(true);
+    expect(result.page.url()).toBe(gatewayUrl);
+    expect(
+      await result.page.evaluate(
+        () =>
+          (window as unknown as { paymentSubmitted?: boolean })
+            .paymentSubmitted,
+      ),
+    ).toBeUndefined();
+
+    // Generic "Pay now" alone on /payment must NEVER be clicked
+    await page.goto("https://starcineplex.com/payment");
+    const manual = await openPaymentGateway(
+      page,
+      undefined,
+      { submitted: false },
+      new AbortController().signal,
+    );
+    expect(manual.ready).toBe(false);
+    expect(
+      await page.evaluate(
+        () => (window as unknown as { charged?: boolean }).charged,
+      ),
+    ).toBeUndefined();
+  }, 20_000);
+});
+
+describe("individual payment gateway tabs for simultaneous missions", () => {
+  it("opens 3 separate payment gateway tabs for 3 simultaneous missions (including 2 on the same show) and focuses each individually", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cinebot-3-gateways-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const context = await chromium.launchPersistentContext(
+      join(dir, "profile"),
+      { headless: true },
+    );
+    cleanups.push(() => context.close());
+
+    const gatewayUrls = [
+      "https://securepay.sslcommerz.com/gwprocess/v4/gw.php?mission=1",
+      "https://tokenized.pay.bka.sh/v1/payment?mission=2",
+      "https://payment.mynagad.com/checkout/mission-3",
+    ];
+    let checkoutIndex = 0;
+
+    await context.route("https://starcineplex.com/**", (route) => {
+      const parsed = new URL(route.request().url());
+      if (parsed.pathname === "/checkout") {
+        const seats = parsed.searchParams.get("seats") || "";
+        const gw = gatewayUrls[checkoutIndex++] || gatewayUrls[0];
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body>
+            <h1>Checkout (${seats})</h1>
+            <button onclick="location.href='${gw}'">Proceed to payment</button>
+          </body></html>`,
+        });
+      }
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html><body>
+          <div style="display:flex;gap:6px">
+            ${[1, 2, 3, 4, 5, 6]
+              .map(
+                (n) =>
+                  `<button type="button" data-seat-label="E${n}" aria-selected="false" style="width:32px;height:32px" onclick="this.setAttribute('aria-selected', this.getAttribute('aria-selected') === 'true' ? 'false' : 'true'); const sel = Array.from(document.querySelectorAll('[aria-selected=true]')).map(b => b.textContent); document.getElementById('proceed').disabled = sel.length === 0; document.getElementById('proceed').dataset.seats = sel.join(',');">E${n}</button>`,
+              )
+              .join("")}
+          </div>
+          <button id="proceed" disabled onclick="location.href='/checkout?seats=' + encodeURIComponent(this.dataset.seats)">Proceed to checkout</button>
+        </body></html>`,
+      });
+    });
+
+    for (const pattern of [
+      "https://securepay.sslcommerz.com/**",
+      "https://tokenized.pay.bka.sh/**",
+      "https://payment.mynagad.com/**",
+    ]) {
+      await context.route(pattern, (route) =>
+        route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body><h1>Hosted Payment Gateway</h1><p>${route.request().url()}</p><button onclick="window.paymentSubmitted=true">Pay now</button></body></html>`,
+        }),
+      );
+    }
+
+    const driver = new BrowserDriver(join(dir, "unused"), true);
+    Object.assign(driver, { context });
+
+    const makeShow = (id: string): Showtime => ({
+      id,
+      movie: { id: `m-${id}`, title: `Film ${id}` },
+      cinema: { id: "star-cineplex", name: "Star Cineplex", location: "Dhaka" },
+      hall: { id: "h1", name: "Hall 1", screenType: "standard", capacity: 6 },
+      date: "2099-12-01",
+      time: "19:00",
+      screenType: "standard",
+      price: 550,
+      currency: "BDT",
+      availableSeats: 6,
+      totalSeats: 6,
+      bookingUrl: `https://starcineplex.com/shows/${id}/seats`,
+    });
+
+    const showA = makeShow("show-shared");
+    const showB = makeShow("show-shared"); // Same show as Mission 1!
+    const showC = makeShow("show-other");
+
+    const makeInput = (targetSeats: string[]) =>
+      validateTask({
+        movieName: "Concurrent Gateway Film",
+        targetDate: "2099-12-01",
+        requiredSeats: 2,
+        mode: "monitor",
+        source: "live",
+        allowedRows: ["E"],
+        targetSeats,
+        exactSeatsOnly: true,
+        openPaymentGateway: true,
+        autoReserve: true,
+      });
+
+    const signal = new AbortController().signal;
+    const [res1, res2, res3] = await Promise.all([
+      driver.reserve("mission-1", showA, makeInput(["E1", "E2"]), signal),
+      driver.reserve("mission-2", showB, makeInput(["E5", "E6"]), signal),
+      driver.reserve("mission-3", showC, makeInput(["E3", "E4"]), signal),
+    ]);
+
+    expect(res1.status).toBe("awaiting_payment");
+    expect(res2.status).toBe("awaiting_payment");
+    expect(res3.status).toBe("awaiting_payment");
+    expect(res1.selectedSeats).toEqual(["E1", "E2"]);
+    expect(res2.selectedSeats).toEqual(["E5", "E6"]);
+    expect(res3.selectedSeats).toEqual(["E3", "E4"]);
+
+    // Each mission holds its own unique payment gateway URL
+    const returnedUrls = [res1.url, res2.url, res3.url];
+    expect(new Set(returnedUrls).size).toBe(3);
+    for (const url of returnedUrls) {
+      expect(isPaymentGatewayUrl(url)).toBe(true);
+    }
+
+    // All 3 payment gateway tabs remain simultaneously open as 3 distinct Page instances
+    const openPages = context.pages().filter((p) => !p.isClosed());
+    const gwPages = returnedUrls.map((url) =>
+      openPages.find((p) => p.url() === url),
+    );
+    expect(gwPages.every(Boolean)).toBe(true);
+    expect(new Set(gwPages).size).toBe(3);
+
+    // focus(taskId, show) focuses each mission's exact individual payment gateway tab
+    const spies = gwPages.map((p) => vi.spyOn(p!, "bringToFront"));
+    await driver.focus("mission-1", showA, "live");
+    await driver.focus("mission-2", showB, "live");
+    await driver.focus("mission-3", showC, "live");
+    expect(spies[0]).toHaveBeenCalledTimes(1);
+    expect(spies[1]).toHaveBeenCalledTimes(1);
+    expect(spies[2]).toHaveBeenCalledTimes(1);
+
+    // Cancelling mission-1 must NOT close its already-open payment gateway tab
+    await driver.cancel("mission-1");
+    expect(gwPages[0]!.isClosed()).toBe(false);
+    expect(gwPages[1]!.isClosed()).toBe(false);
+    expect(gwPages[2]!.isClosed()).toBe(false);
+  }, 30_000);
+});
