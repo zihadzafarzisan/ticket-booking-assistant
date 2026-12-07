@@ -27,7 +27,7 @@ set "BOT_PORT=%PORT%"
 set "DASHBOARD_URL=http://127.0.0.1:%PORT%"
 
 echo ============================================================
-echo   Cinebot - Star Cineplex 1s Drop Sniper ^& Web Dashboard
+echo   Cinebot - Star Cineplex 2s Drop Sniper ^& Terminal Monitor
 echo ============================================================
 echo.
 
@@ -55,6 +55,10 @@ if not errorlevel 1 (
   if "%OPEN_BROWSER%"=="1" (
     echo [INFO] Opening web dashboard...
     start "" "%DASHBOARD_URL%"
+  )
+  if exist "bot\dist\index.js" (
+    echo [INFO] Attaching live terminal monitor...
+    node "bot\dist\index.js" --watch --port %PORT%
   )
   exit /b 0
 )

@@ -8,6 +8,12 @@ import { resolve, sep, extname } from "node:path";
 import type { BotRunner } from "./runner";
 import type { LiveInventoryService } from "./live-inventory";
 import type { CredentialStore } from "./credentials";
+import type { BotNotifier } from "./notifier";
+import {
+  renderDemoCheckoutHtml,
+  renderDemoSeatMapHtml,
+  type DemoSandboxService,
+} from "./demo-sandbox";
 import {
   validateBrowserEndpoint,
   type BrowserConnection,
@@ -48,10 +54,26 @@ function json(res: ServerResponse, status: number, value: unknown) {
   });
   res.end(JSON.stringify(value));
 }
+function html(
+  res: ServerResponse,
+  status: number,
+  content: string,
+  headOnly = false,
+) {
+  res.writeHead(status, {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+  });
+  res.end(headOnly ? undefined : content);
+}
 export interface ServerOptions {
   credentials?: CredentialStore;
   browserConnection?: BrowserConnection;
+  notifier?: BotNotifier;
   inventory?: LiveInventoryService;
+  demoSandbox?: DemoSandboxService;
   staticDirectory?: string;
   devHandler?: (req: IncomingMessage, res: ServerResponse) => void;
 }
@@ -87,6 +109,7 @@ export function createBotServer(
           json(res, 200, {
             browser: options.browserConnection.settings(),
             credentials: options.credentials.status(),
+            ...(options.notifier ? { notifier: options.notifier.status() } : {}),
           });
           return;
         }
@@ -101,6 +124,15 @@ export function createBotServer(
               "The live inventory service is unavailable.",
             );
           json(res, 200, options.inventory.snapshot());
+          return;
+        }
+        if (req.method === "GET" && route === "/api/demo-sandbox") {
+          if (!options.demoSandbox)
+            throw new HttpError(
+              503,
+              "The demo sandbox service is unavailable.",
+            );
+          json(res, 200, options.demoSandbox.snapshot());
           return;
         }
         if (req.method === "GET" && route === "/api/events") {
@@ -126,8 +158,17 @@ export function createBotServer(
           };
           const unsubscribeInventory =
             options.inventory?.subscribe(sendInventory);
+          const sendSandbox = () => {
+            if (options.demoSandbox && !res.destroyed)
+              res.write(
+                `event: demo-sandbox\ndata: ${JSON.stringify(options.demoSandbox.snapshot())}\n\n`,
+              );
+          };
+          const unsubscribeSandbox =
+            options.demoSandbox?.subscribe(sendSandbox);
           send();
           sendInventory();
+          sendSandbox();
           const keepalive = setInterval(() => {
             if (!res.destroyed) res.write(": keepalive\n\n");
           }, 15_000);
@@ -135,6 +176,7 @@ export function createBotServer(
             clearInterval(keepalive);
             unsubscribe();
             unsubscribeInventory?.();
+            unsubscribeSandbox?.();
             connections.delete(res);
           });
           return;
@@ -182,6 +224,19 @@ export function createBotServer(
             json(res, 200, await options.browserConnection.configure(input));
             return;
           }
+          if (route === "/api/settings/notifier") {
+            if (!options.notifier)
+              throw new HttpError(503, "Notifier settings are unavailable.");
+            json(res, 200, await options.notifier.configure(input));
+            return;
+          }
+          if (route === "/api/settings/notifier/test") {
+            if (!options.notifier)
+              throw new HttpError(503, "Notifier is unavailable.");
+            const result = await options.notifier.sendTest();
+            json(res, 200, { ...result, status: options.notifier.status() });
+            return;
+          }
           if (route === "/api/live/refresh") {
             if (!options.inventory)
               throw new HttpError(
@@ -190,6 +245,122 @@ export function createBotServer(
               );
             void options.inventory.refresh().catch(() => {});
             json(res, 202, { ok: true });
+            return;
+          }
+          if (route === "/api/demo-sandbox/reset") {
+            if (!options.demoSandbox)
+              throw new HttpError(
+                503,
+                "The demo sandbox service is unavailable.",
+              );
+            const prevState = options.demoSandbox.snapshot();
+            const toStop = new Set<string>();
+            if (prevState.activeTaskId) toStop.add(prevState.activeTaskId);
+            for (const task of runner.snapshot().tasks) {
+              if (
+                task.input.source === "sandbox" &&
+                !["stopped", "completed"].includes(task.status)
+              ) {
+                toStop.add(task.id);
+              }
+            }
+            for (const id of toStop) {
+              try {
+                await runner.stop(id);
+              } catch {
+                /* ignore missing task */
+              }
+            }
+            const nextState = options.demoSandbox.reset({
+              movieTitle:
+                typeof input.movieTitle === "string"
+                  ? input.movieTitle
+                  : undefined,
+              occupiedSeats: Array.isArray(input.occupiedSeats)
+                ? input.occupiedSeats
+                : undefined,
+            });
+            json(res, 200, nextState);
+            return;
+          }
+          if (route === "/api/demo-sandbox/release") {
+            if (!options.demoSandbox)
+              throw new HttpError(
+                503,
+                "The demo sandbox service is unavailable.",
+              );
+            json(res, 200, options.demoSandbox.release());
+            return;
+          }
+          if (route === "/api/demo-sandbox/start-bot") {
+            if (!options.demoSandbox)
+              throw new HttpError(
+                503,
+                "The demo sandbox service is unavailable.",
+              );
+            const prevState = options.demoSandbox.snapshot();
+            if (prevState.activeTaskId) {
+              try {
+                const existing = runner.get(prevState.activeTaskId);
+                if (!["stopped", "completed"].includes(existing.status)) {
+                  await runner.stop(prevState.activeTaskId);
+                }
+              } catch {
+                /* ignore missing task */
+              }
+            }
+            if (typeof input.movieTitle === "string" && input.movieTitle.trim()) {
+              options.demoSandbox.setMovieTitle(input.movieTitle);
+            }
+            if (Array.isArray(input.occupiedSeats)) {
+              options.demoSandbox.setOccupiedSeats(input.occupiedSeats);
+            }
+            const state = options.demoSandbox.snapshot();
+            const targetSeats = Array.isArray(input.targetSeats)
+              ? input.targetSeats.filter(
+                  (seat: unknown): seat is string =>
+                    typeof seat === "string" && seat.trim().length > 0,
+                )
+              : [];
+            const allowedRows = Array.isArray(input.allowedRows)
+              ? input.allowedRows
+              : [];
+            const requiredSeats =
+              input.requiredSeats !== undefined
+                ? Number(input.requiredSeats)
+                : targetSeats.length > 0
+                  ? targetSeats.length
+                  : 2;
+            const intervalSeconds =
+              input.intervalSeconds !== undefined
+                ? Number(input.intervalSeconds)
+                : 2;
+            const exactSeatsOnly =
+              targetSeats.length > 0 && input.exactSeatsOnly === true;
+            const task = await runner.create({
+              movieName: state.movieTitle,
+              targetDate: state.date,
+              requiredSeats,
+              mode: "monitor",
+              source: "sandbox",
+              intervalSeconds,
+              allowedRows,
+              preferredTimes: [],
+              locationIds: [],
+              preferredCategory: "any",
+              rowPreference: "center",
+              strategy: "best",
+              keepTogether: true,
+              autoReserve: true,
+              openPaymentGateway: true,
+              refreshBrowserPage: true,
+              targetShowId: state.showId,
+              targetMovieId: state.movieId,
+              ...(targetSeats.length ? { targetSeats } : {}),
+              exactSeatsOnly,
+            });
+            const sandbox = options.demoSandbox.setActiveTaskId(task.id);
+            json(res, 201, { task, sandbox });
             return;
           }
           if (route === "/api/tasks") {
@@ -263,6 +434,72 @@ export function createBotServer(
           }
         }
         throw new HttpError(404, "API route not found.");
+      }
+      if (route.startsWith("/demo-cinema/")) {
+        if (!options.demoSandbox)
+          throw new HttpError(
+            503,
+            "The demo sandbox service is unavailable.",
+          );
+        const seatsMatch = route.match(
+          /^\/demo-cinema\/shows\/([^/]+)\/seats$/,
+        );
+        if (
+          seatsMatch &&
+          (req.method === "GET" || req.method === "HEAD")
+        ) {
+          const requestedShowId = decodeURIComponent(seatsMatch[1]);
+          if (requestedShowId !== options.demoSandbox.showId)
+            throw new HttpError(404, "Demo cinema show not found.");
+          html(
+            res,
+            200,
+            renderDemoSeatMapHtml(options.demoSandbox.snapshot()),
+            req.method === "HEAD",
+          );
+          return;
+        }
+        if (
+          route === "/demo-cinema/checkout" &&
+          (req.method === "GET" || req.method === "HEAD")
+        ) {
+          const rawSeats = url.searchParams.get("seats") || "";
+          const seats = rawSeats
+            .split(",")
+            .map((seat) => seat.trim())
+            .filter(Boolean);
+          if (seats.length > 0 && req.method === "GET") {
+            options.demoSandbox.recordCheckout(seats);
+          }
+          const state = options.demoSandbox.snapshot();
+          html(
+            res,
+            200,
+            renderDemoCheckoutHtml(
+              state,
+              seats.length > 0 ? state.bookedSeats : undefined,
+            ),
+            req.method === "HEAD",
+          );
+          return;
+        }
+        if (req.method === "POST" && route === "/demo-cinema/api/select") {
+          const input = await body(req);
+          const next = options.demoSandbox.recordSeatSelection(
+            Array.isArray(input.seats) ? input.seats : [],
+          );
+          json(res, 200, next);
+          return;
+        }
+        if (req.method === "POST" && route === "/demo-cinema/api/checkout") {
+          const input = await body(req);
+          const next = options.demoSandbox.recordCheckout(
+            Array.isArray(input.seats) ? input.seats : [],
+          );
+          json(res, 200, next);
+          return;
+        }
+        throw new HttpError(404, "Demo cinema route not found.");
       }
       if (options.devHandler) {
         options.devHandler(req, res);

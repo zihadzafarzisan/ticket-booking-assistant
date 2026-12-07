@@ -13,7 +13,7 @@ $env:BOT_PORT = "$Port"
 $dashboardUrl = "http://127.0.0.1:$Port"
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  Cinebot - Star Cineplex 1s Drop Sniper & Web Dashboard" -ForegroundColor Cyan
+Write-Host "  Cinebot - Star Cineplex 2s Drop Sniper & Terminal Monitor" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -46,6 +46,11 @@ if (Test-CinebotReady -Url $dashboardUrl) {
     if (-not $NoBrowser -and $env:CINEBOT_NO_BROWSER -ne "1") {
         Write-Host "[INFO] Opening web dashboard..." -ForegroundColor Green
         Start-Process $dashboardUrl
+    }
+    if (Test-Path -LiteralPath "bot\dist\index.js") {
+        Write-Host "[INFO] Attaching live terminal monitor..." -ForegroundColor Cyan
+        & node "bot\dist\index.js" --watch --port $Port
+        exit $LASTEXITCODE
     }
     exit 0
 }
