@@ -4,6 +4,7 @@ import { inventoryFixture } from "../../bot/src/testing/live-fixture";
 export default async function setup() {
   process.env.BOT_EMBEDDED = "1";
   process.env.BOT_HEADLESS = "1";
+  process.env.BOT_NO_NOTIFY = "1";
   const { startBot } = await import("../../bot/dist/index.js");
   const tomorrow = new Date(Date.now() + 30 * 3600_000)
     .toISOString()

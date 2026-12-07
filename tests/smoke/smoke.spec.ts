@@ -1,12 +1,14 @@
 import { test, expect } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import type { DemoSandboxState } from "../../bot/src/contracts";
 import type { LiveInventory } from "../../bot/src/live-types";
 
-test("production bot, dashboard, inventory refresh and demo task lifecycle", async ({
+test("production bot, dashboard, inventory refresh, demo task lifecycle and Demo Test Window", async ({
   page,
   request,
 }) => {
+  test.setTimeout(90_000);
   const base = process.env.CINEBOT_SMOKE_URL;
   if (!base) throw new Error("Smoke setup did not start the isolated bot.");
   const live = process.env.CINEBOT_SMOKE_LIVE === "1";
@@ -35,7 +37,19 @@ test("production bot, dashboard, inventory refresh and demo task lifecycle", asy
   const initial = await (await request.get(`${base}/api/state`)).json();
   expect(initial.tasks).toEqual([]);
   expect(initial.browser.connected).toBe(false);
-  checks.push("production startup, health/config APIs and isolated state");
+  const settings = await (await request.get(`${base}/api/settings`)).json();
+  expect(settings.notifier).toMatchObject({
+    enabled: true,
+    desktop: true,
+    sound: true,
+  });
+  const notifierUpdated = await (
+    await post("/settings/notifier", { enabled: true, desktop: true, sound: true })
+  ).json();
+  expect(notifierUpdated.enabled).toBe(true);
+  const notifierTest = await (await post("/settings/notifier/test", {})).json();
+  expect(notifierTest.status.enabled).toBe(true);
+  checks.push("production startup, health/config/notifier APIs and isolated state");
 
   const inventoryResponse = await request.get(`${base}/api/live`);
   expect(inventoryResponse.status()).toBe(200);
@@ -166,15 +180,225 @@ test("production bot, dashboard, inventory refresh and demo task lifecycle", asy
   const final = await (await request.get(`${base}/api/state`)).json();
   expect(final.tasks).toEqual([]);
   expect(final.browser.connected).toBe(false);
-  expect(errors).toEqual([]);
   checks.push(
     "isolated demo discovery, stop and removal; no cinema booking browser opened",
+  );
+
+  // Full end-to-end smoke test of the interactive Demo Test Window
+  await page.getByTestId("nav-demo-test").click();
+  await expect(page.getByTestId("demo-test-window")).toBeVisible();
+  await expect(page.getByTestId("demo-open-cinema-link")).toHaveAttribute(
+    "href",
+    /\/demo-cinema\/shows\//,
+  );
+
+  await page.getByTestId("demo-row-E").click();
+  await expect(page.getByTestId("demo-row-E")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await page.getByTestId("seat-picker-cell-E5").click();
+  await page.getByTestId("seat-picker-cell-E6").click();
+  await expect(page.getByTestId("target-seats-input")).toHaveValue("E5, E6");
+  await page.getByTestId("exact-seats-only-toggle").check();
+
+  let sandboxTaskId: string | undefined;
+  try {
+    await page.getByTestId("demo-start-bot-btn").click();
+
+    await expect
+      .poll(
+        async () => {
+          const [stateRes, sandboxRes] = await Promise.all([
+            request.get(`${base}/api/state`),
+            request.get(`${base}/api/demo-sandbox`),
+          ]);
+          const state = await stateRes.json();
+          const sandbox: DemoSandboxState = await sandboxRes.json();
+          if (sandbox.activeTaskId) sandboxTaskId = sandbox.activeTaskId;
+          const active = state.tasks.find(
+            (t: { id: string }) => t.id === sandbox.activeTaskId,
+          );
+          if (active?.status === "error") {
+            throw new Error(active.error || "Sandbox demo task errored.");
+          }
+          return {
+            status: active?.status,
+            checks: active?.checks ?? 0,
+            released: sandbox.released,
+            selected: sandbox.selectedSeats.length,
+            booked: sandbox.bookedSeats.length,
+            checkoutReached: sandbox.checkoutReached,
+          };
+        },
+        {
+          timeout: 15_000,
+          message:
+            "demo sandbox bot should run at least 1 check while tickets are unreleased",
+        },
+      )
+      .toMatchObject({
+        status: "monitoring",
+        released: false,
+        selected: 0,
+        booked: 0,
+        checkoutReached: false,
+      });
+
+    await expect
+      .poll(
+        async () => {
+          const state = await (await request.get(`${base}/api/state`)).json();
+          const active = state.tasks.find(
+            (t: { id: string }) => t.id === sandboxTaskId,
+          );
+          return active?.checks ?? 0;
+        },
+        {
+          timeout: 15_000,
+          message: "demo sandbox bot should record at least 1 monitoring check",
+        },
+      )
+      .toBeGreaterThanOrEqual(1);
+
+    await expect(page.getByTestId("demo-live-status")).toContainText(
+      /Watching every \d+s \[Check #[1-9]\d*\]/,
+    );
+    await expect(page.getByTestId("demo-live-seat-E5")).toHaveAttribute(
+      "data-status",
+      "locked",
+    );
+    await expect(page.getByTestId("demo-live-seat-E6")).toHaveAttribute(
+      "data-status",
+      "locked",
+    );
+
+    await page.screenshot({
+      path: resolve(directory, "demo-before-release.png"),
+      fullPage: true,
+    });
+
+    await page.getByTestId("demo-release-tickets-btn").click();
+
+    await expect
+      .poll(
+        async () => {
+          const [stateRes, sandboxRes] = await Promise.all([
+            request.get(`${base}/api/state`),
+            request.get(`${base}/api/demo-sandbox`),
+          ]);
+          const state = await stateRes.json();
+          const sandbox: DemoSandboxState = await sandboxRes.json();
+          const active = state.tasks.find(
+            (t: { id: string }) => t.id === sandboxTaskId,
+          );
+          if (active?.status === "error") {
+            throw new Error(active.error || "Sandbox demo task errored.");
+          }
+          return {
+            status: active?.status,
+            released: sandbox.released,
+            checkoutReached: sandbox.checkoutReached,
+            bookedSeats: [...sandbox.bookedSeats].sort(),
+          };
+        },
+        {
+          timeout: 30_000,
+          message:
+            "demo sandbox bot should auto-detect release, select E5 & E6, and reach checkout",
+        },
+      )
+      .toEqual({
+        status: "awaiting_payment",
+        released: true,
+        checkoutReached: true,
+        bookedSeats: ["E5", "E6"],
+      });
+
+    await expect(page.getByTestId("demo-live-status")).toContainText(
+      "Seats Locked / Checkout Ready!",
+    );
+    await expect(page.getByTestId("demo-live-status")).toContainText("E5, E6");
+    await expect(page.getByTestId("demo-live-seat-E5")).toHaveAttribute(
+      "data-status",
+      "booked",
+    );
+    await expect(page.getByTestId("demo-live-seat-E6")).toHaveAttribute(
+      "data-status",
+      "booked",
+    );
+
+    await page.screenshot({
+      path: resolve(directory, "demo-after-capture.png"),
+      fullPage: true,
+    });
+
+    await page.getByTestId("demo-reset-btn").click();
+
+    await expect
+      .poll(
+        async () => {
+          const [stateRes, sandboxRes] = await Promise.all([
+            request.get(`${base}/api/state`),
+            request.get(`${base}/api/demo-sandbox`),
+          ]);
+          const state = await stateRes.json();
+          const sandbox: DemoSandboxState = await sandboxRes.json();
+          const taskAfterReset = state.tasks.find(
+            (t: { id: string }) => t.id === sandboxTaskId,
+          );
+          return {
+            released: sandbox.released,
+            checkoutReached: sandbox.checkoutReached,
+            bookedCount: sandbox.bookedSeats.length,
+            selectedCount: sandbox.selectedSeats.length,
+            activeTaskId: sandbox.activeTaskId ?? null,
+            taskStatus: taskAfterReset?.status ?? "removed",
+          };
+        },
+        {
+          timeout: 10_000,
+          message: "demo reset should clear sandbox state and stop sandbox task",
+        },
+      )
+      .toEqual({
+        released: false,
+        checkoutReached: false,
+        bookedCount: 0,
+        selectedCount: 0,
+        activeTaskId: null,
+        taskStatus: "stopped",
+      });
+
+    await expect(page.getByTestId("demo-live-status")).toContainText(
+      "Not Started",
+    );
+    await expect(page.getByTestId("demo-release-tickets-btn")).toBeEnabled();
+    await expect(page.getByTestId("demo-live-seat-E5")).toHaveAttribute(
+      "data-status",
+      "locked",
+    );
+  } finally {
+    if (sandboxTaskId) {
+      const state = await (await request.get(`${base}/api/state`)).json();
+      if (state.tasks.some((t: { id: string }) => t.id === sandboxTaskId)) {
+        await post(`/tasks/${sandboxTaskId}/stop`);
+        await post(`/tasks/${sandboxTaskId}/remove`);
+      }
+    }
+  }
+
+  const cleaned = await (await request.get(`${base}/api/state`)).json();
+  expect(cleaned.tasks).toEqual([]);
+  expect(errors).toEqual([]);
+  checks.push(
+    "Demo Test Window: pre-release monitoring, automatic E5/E6 capture on release, checkout handoff, and clean reset",
   );
   const report = {
     status: "passed",
     mode: live ? "live" : "fixture",
     checkedAt: new Date().toISOString(),
-    version: final.version,
+    version: cleaned.version,
     checks,
     inventory: {
       fetchedAt: inventory.fetchedAt,
@@ -184,7 +408,12 @@ test("production bot, dashboard, inventory refresh and demo task lifecycle", asy
       halls: inventory.halls.length,
       ...inventory.counts,
     },
-    screenshots: ["dashboard.png", "live-inventory.png"],
+    screenshots: [
+      "dashboard.png",
+      "live-inventory.png",
+      "demo-before-release.png",
+      "demo-after-capture.png",
+    ],
   };
   await writeFile(
     resolve(directory, "summary.json"),

@@ -14,6 +14,7 @@ export default async function setup() {
   }
   process.env.BOT_EMBEDDED = "1";
   process.env.BOT_HEADLESS = "1";
+  process.env.BOT_NO_NOTIFY = "1";
   const { startBot } = await import("../../bot/dist/index.js");
   const root = resolve(".bot-test-data");
   await mkdir(root, { recursive: true });

@@ -163,3 +163,100 @@ test("ambiguous charge controls and unrecognized gateway links stay manual", asy
     openPaymentGateway(page, undefined, { submitted: false }, control.signal),
   ).rejects.toThrow();
 });
+
+test("3 simultaneous missions (2 on same show + 1 on another show) open 3 individual payment gateway tabs and focus independently", async ({
+  context,
+}) => {
+  const showA: Showtime = {
+    ...show,
+    id: "gateway-fixture-a",
+    bookingUrl: "https://starcineplex.com/shows/gateway-fixture-a/seats",
+  };
+  const showB: Showtime = {
+    ...show,
+    id: "gateway-fixture-b",
+    bookingUrl: "https://starcineplex.com/shows/gateway-fixture-b/seats",
+  };
+
+  let checkoutSeq = 0;
+  await context.route("https://starcineplex.com/**", (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/checkout") {
+      checkoutSeq += 1;
+      const gwUrl = `https://securepay.sslcommerz.com/gwprocess/v4/gw.php?mission=${checkoutSeq}&show=${encodeURIComponent(url.searchParams.get("show") || "")}`;
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<div id="app">Loading checkout…</div><script>setTimeout(() => { document.getElementById('app').innerHTML = '<button onclick="location.href=\\'${gwUrl}\\'">Pay with SSLCommerz</button>'; }, 120);</script>`,
+      });
+    }
+    const showId = url.pathname.includes("gateway-fixture-b")
+      ? "gateway-fixture-b"
+      : "gateway-fixture-a";
+    return route.fulfill({
+      contentType: "text/html",
+      body: `<div style="display:flex;gap:5px">${[1, 2, 3, 4, 5, 6].map((number) => `<button data-seat-label="B${number}" aria-selected="false" style="width:30px;height:34px" onclick="this.setAttribute('aria-selected','true');document.querySelector('#continue').disabled=document.querySelectorAll('[aria-selected=true]').length!==2">B${number}</button>`).join("")}</div><button id="continue" disabled onclick="location.href='/checkout?show=${showId}'">Continue</button>`,
+    });
+  });
+
+  await context.route("https://securepay.sslcommerz.com/**", (route) => {
+    const mission = new URL(route.request().url()).searchParams.get("mission");
+    return route.fulfill({
+      contentType: "text/html",
+      body: `<h1>SSLCommerz Gateway #${mission}</h1><button onclick="window.paymentSubmitted=true">Pay now</button>`,
+    });
+  });
+
+  const driver = new BrowserDriver(".bot-test-data/unused", true);
+  Object.assign(driver, { context });
+
+  const [res1, res2, res3] = await Promise.all([
+    driver.reserve("mission-1", showA, input(), new AbortController().signal),
+    driver.reserve("mission-2", showA, input(), new AbortController().signal),
+    driver.reserve("mission-3", showB, input(), new AbortController().signal),
+  ]);
+
+  expect(res1.status).toBe("awaiting_payment");
+  expect(res2.status).toBe("awaiting_payment");
+  expect(res3.status).toBe("awaiting_payment");
+
+  // Each mission gets its own distinct SSLCommerz gateway URL
+  const urls = [res1.url, res2.url, res3.url];
+  for (const url of urls) {
+    expect(url).toMatch(/^https:\/\/securepay\.sslcommerz\.com\/gwprocess\/v4\/gw\.php\?mission=\d+/);
+  }
+  expect(new Set(urls).size).toBe(3);
+
+  // All 3 payment gateway tabs remain simultaneously open in the browser context
+  const openGatewayPages = context
+    .pages()
+    .filter((p) => !p.isClosed() && p.url().startsWith("https://securepay.sslcommerz.com/"));
+  expect(openGatewayPages).toHaveLength(3);
+  expect(new Set(openGatewayPages.map((p) => p.url()))).toEqual(new Set(urls));
+
+  // Never auto-submitted payment on any tab
+  for (const gwPage of openGatewayPages) {
+    expect(
+      await gwPage.evaluate(
+        () =>
+          (window as unknown as { paymentSubmitted?: boolean })
+            .paymentSubmitted,
+      ),
+    ).toBeUndefined();
+  }
+
+  // focus(taskId, show) brings each mission's own exact payment gateway tab to front
+  const focusedUrls: string[] = [];
+  for (const gwPage of openGatewayPages) {
+    const origBringToFront = gwPage.bringToFront.bind(gwPage);
+    gwPage.bringToFront = async () => {
+      focusedUrls.push(gwPage.url());
+      return origBringToFront();
+    };
+  }
+
+  await driver.focus("mission-1", showA);
+  await driver.focus("mission-2", showA);
+  await driver.focus("mission-3", showB);
+
+  expect(focusedUrls).toEqual([res1.url, res2.url, res3.url]);
+});

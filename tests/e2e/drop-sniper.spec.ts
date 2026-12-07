@@ -129,7 +129,7 @@ test("target upcoming not_open show from LiveCineplex, TaskForm, and MovieBookin
   await expect(upcomingRow).toBeVisible();
   const targetDropBtn = upcomingRow.getByTestId("live-target-drop");
   await expect(targetDropBtn).toBeEnabled();
-  await expect(targetDropBtn).toContainText("Target drop (1s)");
+  await expect(targetDropBtn).toContainText("Target drop (2s)");
 
   await page.screenshot({
     path: screenshotPath("live-cineplex-upcoming-target.png"),
@@ -182,7 +182,7 @@ test("target upcoming not_open show from LiveCineplex, TaskForm, and MovieBookin
     movieName: "Upcoming Film",
     mode: "monitor",
     source: "live",
-    intervalSeconds: 1,
+    intervalSeconds: 2,
     requiredSeats: 2,
     targetSeats: ["E5", "E6"],
     exactSeatsOnly: true,
@@ -272,7 +272,7 @@ test("target upcoming not_open show from LiveCineplex, TaskForm, and MovieBookin
     targetDate: showLater.date,
     mode: "monitor",
     source: "live",
-    intervalSeconds: 1,
+    intervalSeconds: 2,
     requiredSeats: 2,
     targetSeats: ["E5", "E6"],
     refreshBrowserPage: true,
@@ -1392,13 +1392,29 @@ test("[W1] SVG seat elements with hyphenated seat-booked and seat-selected class
   }
 });
 
-test("[W4/W7] UI disables exactSeatsOnly with 0 seats, wires preferredHall & preferredShowtime, and renders 16-column seat picker cleanly on desktop & mobile", async ({
+test("[W4/W7] UI disables exactSeatsOnly with 0 seats, wires hall tier & showtime without clutter, and renders 16-column seat picker cleanly on desktop & mobile", async ({
   page,
 }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "New mission", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
+
+  // Streamlined UI: removed cluttered inputs are absent; Hall Tier + Showtime + E->F->G fallback are primary
+  await expect(dialog.getByTestId("preferred-hall-input")).toHaveCount(0);
+  await expect(dialog.getByTestId("preferred-showtime-input")).toHaveCount(0);
+  await expect(dialog.getByTestId("hall-tier-select")).toBeVisible();
+  await expect(dialog).toContainText(/F → G/);
+
+  // Star Cineplex 10-seat per-booking warning appears for > 10 seats in live mode
+  await expect(dialog.getByTestId("seat-limit-warning")).toHaveCount(0);
+  await dialog.getByLabel("Number of seats", { exact: true }).fill("14");
+  await expect(dialog.getByTestId("seat-limit-warning")).toBeVisible();
+  await expect(dialog.getByTestId("seat-limit-warning")).toContainText(
+    "10 seats per online booking",
+  );
+  await dialog.getByLabel("Number of seats", { exact: true }).fill("2");
+  await expect(dialog.getByTestId("seat-limit-warning")).toHaveCount(0);
 
   // W4: Exact seats only is disabled when 0 target seats are selected
   const exactToggle = dialog.getByTestId("exact-seats-only-toggle");
@@ -1426,17 +1442,18 @@ test("[W4/W7] UI disables exactSeatsOnly with 0 seats, wires preferredHall & pre
   await expect(exactToggle).toBeDisabled();
   await expect(exactToggle).not.toBeChecked();
 
-  // Re-select E15 & E16, enable strict mode, and fill preferredHall & preferredShowtime
+  // Re-select E15 & E16, enable strict mode, and select Hall Tier + Showtime
   await cellE15.click();
   await cellE16.click();
   await exactToggle.check();
   await dialog.getByLabel("Movie name").fill("Upcoming Film");
   await dialog.getByRole("button", { name: /Monitor a drop/ }).click();
-  await dialog.getByTestId("preferred-hall-input").fill("VIP Hall");
-  await dialog.getByTestId("preferred-showtime-input").fill("20:00");
+  await dialog.getByTestId("hall-tier-select").selectOption("vip");
+  await dialog.getByRole("button", { name: "Any time", exact: true }).click();
+  await dialog.getByRole("button", { name: /Evening/ }).click();
 
   await page.screenshot({
-    path: screenshotPath("task-form-w4-w7-16col.png"),
+    path: screenshotPath("simplified-booking-ui.png"),
     fullPage: true,
   });
 
@@ -1460,8 +1477,10 @@ test("[W4/W7] UI disables exactSeatsOnly with 0 seats, wires preferredHall & pre
     requiredSeats: 2,
     targetSeats: ["E15", "E16"],
     exactSeatsOnly: true,
-    preferredHall: "VIP Hall",
-    preferredShowtime: "20:00",
+    preferredCategory: "vip",
+    preferredTimes: ["evening"],
+    rowPreference: "center",
+    strategy: "best",
     mode: "monitor",
     refreshBrowserPage: true,
   });

@@ -257,3 +257,62 @@ test("waits for SPA login hydration after checkout redirect and flags passwordle
   expect(turnstile).toContain("OTP or CAPTCHA");
   expect(await page.locator('input[type="password"]').inputValue()).toBe("");
 });
+
+test("auto-relogins repeatedly when Star Cineplex session expires multiple times on the same task", async ({
+  page,
+  context,
+}) => {
+  let loggedIn = false;
+  const submitted: unknown[] = [];
+  await context.route("https://starcineplex.com/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/session") {
+      submitted.push(route.request().postDataJSON());
+      loggedIn = true;
+      await route.fulfill({ json: { ok: true } });
+      return;
+    }
+    const body =
+      path === "/checkout"
+        ? "<h1>Payment fixture</h1><button>Pay now</button>"
+        : !loggedIn
+          ? login("/shows/login-fixture/seats")
+          : seats("/checkout");
+    await route.fulfill({ contentType: "text/html", body });
+  });
+
+  const attempt = { submitted: false };
+
+  // First session expiry -> auto-login succeeds and lands on seats page
+  await page.goto(show.bookingUrl);
+  const firstLogin = await handleCinemaLogin(
+    page,
+    credentials,
+    attempt,
+    new AbortController().signal,
+  );
+  expect(firstLogin).toBeUndefined();
+  expect(submitted).toHaveLength(1);
+  // Confirming logged-in seat page resets attempt.submitted for future expiries
+  const onSeats = await handleCinemaLogin(
+    page,
+    credentials,
+    attempt,
+    new AbortController().signal,
+  );
+  expect(onSeats).toBeUndefined();
+  expect(attempt.submitted).toBe(false);
+
+  // Second session expiry minutes later -> auto-relogins again automatically
+  loggedIn = false;
+  await page.goto(show.bookingUrl);
+  const secondLogin = await handleCinemaLogin(
+    page,
+    credentials,
+    attempt,
+    new AbortController().signal,
+  );
+  expect(secondLogin).toBeUndefined();
+  expect(submitted).toHaveLength(2);
+  await expect(page.locator('[data-seat-label="B1"]')).toBeVisible();
+});

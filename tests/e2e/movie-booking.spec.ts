@@ -81,12 +81,20 @@ test("movie click previews dates, seats and branches and submits the exact booki
   });
   expect(submitted?.targetShowId).toBeUndefined();
   await dialog.getByLabel("Booking seat count", { exact: true }).fill("9");
+  await expect(dialog.getByTestId("seat-limit-warning")).toHaveCount(0);
   await expect(
     dialog.getByRole("heading", {
       name: "Not enough seats in one show",
       exact: true,
     }),
   ).toBeVisible();
+  await dialog.getByLabel("Booking seat count", { exact: true }).fill("14");
+  await expect(dialog.getByTestId("seat-limit-warning")).toBeVisible();
+  await expect(dialog.getByTestId("seat-limit-warning")).toContainText(
+    "10 seats per online booking",
+  );
+  await dialog.getByLabel("Booking seat count", { exact: true }).fill("9");
+  await expect(dialog.getByTestId("seat-limit-warning")).toHaveCount(0);
   await dialog.getByRole("button", { name: "Any row", exact: true }).click();
   await expect(
     dialog.getByRole("button", { name: "B", exact: true }),
