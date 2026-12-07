@@ -5,7 +5,9 @@ import { api, subscribe } from "./api";
 import TaskForm from "./TaskForm";
 import SeatInspector from "./SeatInspector";
 import LiveCineplex from "./LiveCineplex";
+import DemoTestWindow from "./DemoTestWindow";
 import { CinemaSettings } from "./CinemaSettings";
+import { NotifierSettings } from "./NotifierSettings";
 import MovieBooking, { type MovieBookingChoice } from "./MovieBooking";
 import type { LiveInventory } from "../../bot/src/live-types";
 import { explainMovieAvailability } from "../../bot/src/availability";
@@ -13,13 +15,15 @@ import {
   STAR_CINEPLEX_LOCATIONS,
   TIME_SLOT_CONFIG,
 } from "../../packages/core/src";
-import type {
-  ExtendedBotTask,
-  ExtendedCandidate,
-  ExtendedSnapshot,
-  ExtendedTaskInput,
-  HandoffReason,
-  PageRefreshState,
+import {
+  SEAT_CATEGORY_OPTIONS,
+  type DemoSandboxState,
+  type ExtendedBotTask,
+  type ExtendedCandidate,
+  type ExtendedSnapshot,
+  type ExtendedTaskInput,
+  type HandoffReason,
+  type PageRefreshState,
 } from "./types";
 
 const formatAwaitingUserReason = (reason?: HandoffReason): string => {
@@ -55,7 +59,7 @@ const statusLabels: Record<TaskStatus, string> = {
 const pageRefreshLabels: Record<PageRefreshState, string> = {
   idle: "Idle",
   warming: "Warming cinema tab",
-  refreshing: "Refreshing live (1s)",
+  refreshing: "Refreshing live",
   drop_detected: "Ticket drop detected",
   selecting: "Locking exact seats",
   handoff: "Handed off to checkout",
@@ -99,6 +103,21 @@ const playAlertChime = (kind: "awaiting_payment" | "awaiting_user" | "error") =>
     osc.onended = () => void ctx.close();
   } catch {}
 };
+const formatHandoffHost = (url?: string): string | undefined => {
+  if (!url) return undefined;
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname;
+  } catch {
+    return undefined;
+  }
+};
+const findPrimaryHandoff = (task: ExtendedBotTask) =>
+  task.results.find(
+    (r) =>
+      r.handoff?.status === "awaiting_payment" ||
+      r.handoff?.selectedSeats?.length,
+  ) || task.results.find((r) => r.handoff);
 const timeAgo = (time: string) => {
   const diff = Math.max(0, Date.now() - Date.parse(time));
   return diff < 60_000
@@ -199,11 +218,12 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [page, setPage] = useState<
-    "overview" | "cinema" | "tasks" | "activity" | "settings" | "detail"
+    "overview" | "cinema" | "demo-test" | "tasks" | "activity" | "settings" | "detail"
   >("overview");
   const [selectedId, setSelectedId] = useState<string>();
   const [showForm, setShowForm] = useState(false);
   const [inventory, setInventory] = useState<LiveInventory>();
+  const [sandbox, setSandbox] = useState<DemoSandboxState>();
   const [missionSeed, setMissionSeed] = useState<Partial<ExtendedTaskInput>>();
   const [bookingChoice, setBookingChoice] = useState<MovieBookingChoice>();
   const [editingTaskId, setEditingTaskId] = useState<string>();
@@ -225,6 +245,7 @@ export default function App() {
       : "unsupported",
   );
   const notified = useRef(new Map<string, TaskStatus>());
+  const notifiedFound = useRef(new Map<string, string>());
   const latestSnapshot = useRef({ startedAt: "", seq: -1 });
   const applySnapshot = (value: ExtendedSnapshot) => {
     const seq = value.seq ?? 0;
@@ -277,6 +298,11 @@ export default function App() {
           );
         }
       });
+    api<DemoSandboxState>("/demo-sandbox")
+      .then((value) => {
+        if (mounted) setSandbox(value);
+      })
+      .catch(() => {});
     api<ExtendedSnapshot>("/state")
       .then((value) => {
         if (mounted) {
@@ -286,6 +312,12 @@ export default function App() {
           for (const task of value.tasks) {
             if (alertStatuses.includes(task.status)) {
               notified.current.set(task.id, task.status);
+            }
+            if (task.dropDetectedAt || task.results.length > 0) {
+              notifiedFound.current.set(
+                task.id,
+                task.dropDetectedAt || task.results[0]?.key || "found",
+              );
             }
           }
         }
@@ -303,7 +335,46 @@ export default function App() {
         for (const id of notified.current.keys()) {
           if (!activeIds.has(id)) notified.current.delete(id);
         }
+        for (const id of notifiedFound.current.keys()) {
+          if (!activeIds.has(id)) notifiedFound.current.delete(id);
+        }
         for (const task of value.tasks) {
+          if (task.status === "queued" || task.status === "stopped") {
+            notifiedFound.current.delete(task.id);
+          }
+          const foundKey =
+            task.dropDetectedAt ||
+            (task.results.length > 0 ? task.results[0]?.key || "found" : "");
+          const willAlertStatus =
+            alertStatuses.includes(task.status) &&
+            notified.current.get(task.id) !== task.status;
+          if (
+            foundKey &&
+            !["stopped", "completed", "error"].includes(task.status) &&
+            notifiedFound.current.get(task.id) !== foundKey
+          ) {
+            notifiedFound.current.set(task.id, foundKey);
+            if (!willAlertStatus) {
+              const foundSeats =
+                task.results[0]?.seatLabels?.length
+                  ? task.results[0].seatLabels.join(", ")
+                  : task.input.targetSeats?.length
+                    ? task.input.targetSeats.join(", ")
+                    : `${task.input.requiredSeats} seat${task.input.requiredSeats === 1 ? "" : "s"}`;
+              setToast({
+                message: `Seats found for ${task.input.movieName}: ${foundSeats}!`,
+              });
+              if (
+                "Notification" in window &&
+                Notification.permission === "granted"
+              ) {
+                new Notification(`Seats found: ${task.input.movieName}`, {
+                  body: `${foundSeats} available! Bot is locking your seats.`,
+                });
+              }
+              if (soundRef.current) playAlertChime("awaiting_payment");
+            }
+          }
           if (running.includes(task.status)) {
             notified.current.delete(task.id);
             continue;
@@ -372,6 +443,9 @@ export default function App() {
       (value) => {
         if (mounted) setInventory(value);
       },
+      (value) => {
+        if (mounted) setSandbox(value);
+      },
     );
     return () => {
       mounted = false;
@@ -393,6 +467,9 @@ export default function App() {
     [tasks],
   );
   const selected = tasks.find((t) => t.id === selectedId);
+  const sandboxTask = sandbox?.activeTaskId
+    ? tasks.find((t) => t.id === sandbox.activeTaskId)
+    : undefined;
   const selectedWaitReason =
     selected && selected.input.source === "live" && !selected.results.length
       ? inventory?.status === "live"
@@ -504,45 +581,105 @@ export default function App() {
       })
       .join(", ");
   };
-  const TaskRow = ({ task }: { task: ExtendedBotTask }) => (
-    <button
-      className={`task-row ${selectedId === task.id ? "is-selected" : ""}`}
-      onClick={() => openTask(task)}
-    >
-      <MovieTile title={task.input.movieName} small />
-      <div className="task-name">
-        <strong>{task.input.movieName}</strong>
-        <span>
-          {task.input.mode === "monitor" ? "Drop monitor" : "Instant search"}{" "}
-          <b>·</b> {formatDate(task.input.targetDate)} <b>·</b>{" "}
-          {task.input.requiredSeats} seats{" "}
-          {task.input.targetSeats?.length ? (
-            <>
-              <b>·</b> {task.input.targetSeats.join(", ")}{" "}
-            </>
-          ) : null}
-          {task.input.source === "demo" && <em>DEMO</em>}
-        </span>
+  const TaskRow = ({ task }: { task: ExtendedBotTask }) => {
+    const handoffCandidate = findPrimaryHandoff(task);
+    const handoffHost = formatHandoffHost(handoffCandidate?.handoff?.url);
+    const showFocusBtn =
+      Boolean(handoffCandidate) &&
+      !handoffCandidate?.simulated &&
+      attention.includes(task.status);
+    return (
+      <div
+        className={`task-row-item ${selectedId === task.id ? "is-selected" : ""}`}
+      >
+        <button
+          className={`task-row ${selectedId === task.id ? "is-selected" : ""}`}
+          onClick={() => openTask(task)}
+        >
+          <MovieTile title={task.input.movieName} small />
+          <div className="task-name">
+            <strong>{task.input.movieName}</strong>
+            <span>
+              {task.input.mode === "monitor"
+                ? "Drop monitor"
+                : "Instant search"}{" "}
+              <b>·</b> {formatDate(task.input.targetDate)} <b>·</b>{" "}
+              {task.input.requiredSeats} seats{" "}
+              {handoffCandidate?.handoff?.selectedSeats?.length ? (
+                <>
+                  <b>·</b>{" "}
+                  {handoffCandidate.handoff.selectedSeats.join(", ")}{" "}
+                </>
+              ) : task.input.targetSeats?.length ? (
+                <>
+                  <b>·</b> {task.input.targetSeats.join(", ")}{" "}
+                </>
+              ) : null}
+              {handoffHost && attention.includes(task.status) && (
+                <>
+                  <b>·</b>{" "}
+                  <em className="gateway-host-tag">{handoffHost}</em>{" "}
+                </>
+              )}
+              {task.input.source === "demo" && <em>DEMO</em>}
+              {task.input.source === "sandbox" && <em>SANDBOX</em>}
+            </span>
+          </div>
+          <Status status={task.status} />
+          <span className="row-checks">
+            {task.checks} check{task.checks === 1 ? "" : "s"}
+          </span>
+          <Icon name="chevron" size={17} />
+        </button>
+        {showFocusBtn && handoffCandidate && (
+          <div className="task-row-handoff-bar">
+            <span className="task-row-handoff-meta">
+              <Icon name="browser" size={13} />
+              <span>
+                Individual payment tab
+                {handoffHost ? (
+                  <>
+                    {" · "}
+                    <strong>{handoffHost}</strong>
+                  </>
+                ) : null}
+              </span>
+            </span>
+            <button
+              type="button"
+              data-testid={`focus-payment-btn-${task.id}`}
+              className="button primary compact"
+              disabled={!!busy}
+              onClick={() =>
+                void action(`/tasks/${task.id}/focus`, {
+                  key: handoffCandidate.key,
+                })
+              }
+            >
+              <Icon name="external" size={12} />
+              {task.status === "awaiting_payment"
+                ? "Focus payment gateway"
+                : "Open payment tab"}
+            </button>
+          </div>
+        )}
       </div>
-      <Status status={task.status} />
-      <span className="row-checks">
-        {task.checks} check{task.checks === 1 ? "" : "s"}
-      </span>
-      <Icon name="chevron" size={17} />
-    </button>
-  );
+    );
+  };
   const title =
     page === "cinema"
       ? "Star Cineplex, live."
-      : page === "overview"
-        ? "Mission control."
-        : page === "tasks"
-          ? "Your missions."
-          : page === "activity"
-            ? "The latest, live."
-            : page === "settings"
-              ? "Make it yours."
-              : selected?.input.movieName || "Mission details";
+      : page === "demo-test"
+        ? "Demo Test Window."
+        : page === "overview"
+          ? "Mission control."
+          : page === "tasks"
+            ? "Your missions."
+            : page === "activity"
+              ? "The latest, live."
+              : page === "settings"
+                ? "Make it yours."
+                : selected?.input.movieName || "Mission details";
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -572,6 +709,7 @@ export default function App() {
             [
               { id: "overview", label: "Overview", icon: "grid" },
               { id: "cinema", label: "Live Cineplex", icon: "film" },
+              { id: "demo-test", label: "Demo Test", icon: "bolt" },
               { id: "tasks", label: "Missions", icon: "ticket" },
               { id: "activity", label: "Activity", icon: "activity" },
               { id: "settings", label: "Settings", icon: "settings" },
@@ -579,6 +717,7 @@ export default function App() {
           ).map((item) => (
             <button
               key={item.id}
+              data-testid={`nav-${item.id}`}
               className={
                 page === item.id || (page === "detail" && item.id === "tasks")
                   ? "active"
@@ -590,6 +729,9 @@ export default function App() {
               <span>{item.label}</span>
               {item.id === "tasks" && active.length > 0 && (
                 <b>{active.length}</b>
+              )}
+              {item.id === "demo-test" && sandbox?.checkoutReached && (
+                <b>OK</b>
               )}
               {item.id === "activity" && connected && <i />}
             </button>
@@ -655,11 +797,13 @@ export default function App() {
             <strong>
               {page === "cinema"
                 ? "Live Cineplex"
-                : page === "tasks"
-                  ? "Missions"
-                  : page === "detail"
-                    ? "Mission details"
-                    : page[0].toUpperCase() + page.slice(1)}
+                : page === "demo-test"
+                  ? "Demo Test"
+                  : page === "tasks"
+                    ? "Missions"
+                    : page === "detail"
+                      ? "Mission details"
+                      : page[0].toUpperCase() + page.slice(1)}
             </strong>
           </div>
           <div className="topbar-right">
@@ -698,34 +842,38 @@ export default function App() {
               <span className="eyebrow">
                 {page === "cinema"
                   ? "LIVE SOURCE · STAR CINEPLEX"
-                  : page === "overview"
-                    ? new Date(clock).toLocaleDateString("en-GB", {
-                        weekday: "long",
-                        day: "numeric",
-                        month: "long",
-                      })
-                    : page === "detail"
-                      ? `MISSION ${selectedId?.slice(0, 8).toUpperCase()}`
-                      : "YOUR PERSONAL TICKET ASSISTANT"}
+                  : page === "demo-test"
+                    ? "INTERACTIVE DROP SANDBOX · LOCAL CINEMA"
+                    : page === "overview"
+                      ? new Date(clock).toLocaleDateString("en-GB", {
+                          weekday: "long",
+                          day: "numeric",
+                          month: "long",
+                        })
+                      : page === "detail"
+                        ? `MISSION ${selectedId?.slice(0, 8).toUpperCase()}`
+                        : "YOUR PERSONAL TICKET ASSISTANT"}
               </span>
               <h1>{title}</h1>
               <p>
                 {page === "cinema"
                   ? "Running movies, published halls, and online ticket sales — refreshed from the provider."
-                  : page === "overview"
-                    ? "A clear view of every search, every drop, and every seat."
-                    : page === "tasks"
-                      ? "Every movie night starts with a mission."
-                      : page === "activity"
-                        ? "Everything your bot is doing, as it happens."
-                        : page === "settings"
-                          ? "Your browser, your preferences, your movie nights."
-                          : selected
-                            ? `${selected.input.source === "demo" ? "Demo mission" : "Star Cineplex"} · Created ${timeAgo(selected.createdAt)}`
-                            : "Select a mission from the list."}
+                  : page === "demo-test"
+                    ? "Arm the real drop sniper, click Release Movie Tickets, and watch seats get captured live."
+                    : page === "overview"
+                      ? "A clear view of every search, every drop, and every seat."
+                      : page === "tasks"
+                        ? "Every movie night starts with a mission."
+                        : page === "activity"
+                          ? "Everything your bot is doing, as it happens."
+                          : page === "settings"
+                            ? "Your browser, your preferences, your movie nights."
+                            : selected
+                              ? `${selected.input.source === "sandbox" ? "Demo Test Sandbox" : selected.input.source === "demo" ? "Demo mission" : "Star Cineplex"} · Created ${timeAgo(selected.createdAt)}`
+                              : "Select a mission from the list."}
               </p>
             </div>
-            {page !== "settings" && (
+            {page !== "settings" && page !== "demo-test" && (
               <button
                 className="button primary new-mission"
                 onClick={() => setShowForm(true)}
@@ -742,6 +890,28 @@ export default function App() {
               The dashboard is reconnecting. Leave the bot service running to
               continue your missions.
             </div>
+          )}
+          {page === "demo-test" && (
+            <DemoTestWindow
+              sandbox={sandbox}
+              activeTask={sandboxTask}
+              connected={connected}
+              clock={clock}
+              onSandboxUpdate={setSandbox}
+              onRefreshState={async () => {
+                const [state, nextSandbox] = await Promise.all([
+                  api<ExtendedSnapshot>("/state"),
+                  api<DemoSandboxState>("/demo-sandbox").catch(() => undefined),
+                ]);
+                applySnapshot(state);
+                if (nextSandbox) setSandbox(nextSandbox);
+              }}
+              onStopTask={async (taskId) => {
+                await action(`/tasks/${taskId}/stop`, {}, "Demo bot stopped.");
+              }}
+              onOpenTask={openTask}
+              onToast={setToast}
+            />
           )}
           {page === "cinema" && (
             <LiveCineplex
@@ -1049,9 +1219,11 @@ export default function App() {
                         : "Instant seat search"}
                     </h2>
                     <span>
-                      {selected.input.source === "demo"
-                        ? "SIMULATED DATA"
-                        : "LIVE CINEMA"}{" "}
+                      {selected.input.source === "sandbox"
+                        ? "DEMO TEST SANDBOX"
+                        : selected.input.source === "demo"
+                          ? "SIMULATED DATA"
+                          : "LIVE CINEMA"}{" "}
                       <b>·</b>{" "}
                       {selected.input.keepTogether
                         ? "Seats together"
@@ -1167,6 +1339,16 @@ export default function App() {
                       .join(", ") || "Any time"}
                   </strong>
                 </div>
+                {selected.input.preferredCategory !== "any" && (
+                  <div data-testid="mission-spec-tier">
+                    <span>HALL / SEAT TIER</span>
+                    <strong>
+                      {SEAT_CATEGORY_OPTIONS.find(
+                        (opt) => opt.value === selected.input.preferredCategory,
+                      )?.label || selected.input.preferredCategory}
+                    </strong>
+                  </div>
+                )}
                 {selected.input.preferredHall && (
                   <div data-testid="mission-spec-hall">
                     <span>PREFERRED HALL</span>
@@ -1396,10 +1578,22 @@ export default function App() {
                                   "Complete login, OTP, or CAPTCHA in the cinema browser."}
                               </span>
                             )}
+                            {handoffResult?.handoff?.url && (
+                              <span
+                                className="sniper-handoff-url"
+                                data-testid="sniper-handoff-url"
+                                title={handoffResult.handoff.url}
+                              >
+                                <Icon name="browser" size={12} />
+                                {formatHandoffHost(handoffResult.handoff.url) ||
+                                  handoffResult.handoff.url}
+                              </span>
+                            )}
                           </div>
                           {handoffResult && !handoffResult.simulated && (
                             <button
                               type="button"
+                              data-testid="focus-payment-gateway-btn"
                               className="button primary compact"
                               disabled={!!busy}
                               onClick={() =>
@@ -1409,7 +1603,9 @@ export default function App() {
                               }
                             >
                               <Icon name="external" size={13} />
-                              Focus payment tab
+                              {selected.status === "awaiting_payment"
+                                ? "Focus payment gateway"
+                                : "Open payment tab"}
                             </button>
                           )}
                         </div>
@@ -1705,6 +1901,7 @@ export default function App() {
                   applySnapshot(await api<ExtendedSnapshot>("/state"))
                 }
               />
+              <NotifierSettings />
               <section className="panel settings-card">
                 <div className="settings-title">
                   <span className="settings-symbol amber">

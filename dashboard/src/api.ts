@@ -1,5 +1,5 @@
 import type { LiveInventory } from "../../bot/src/live-types";
-import type { ExtendedSnapshot } from "./types";
+import type { DemoSandboxState, ExtendedSnapshot } from "./types";
 
 export async function api<T = unknown>(
   path: string,
@@ -54,6 +54,7 @@ export function subscribe(
   onSnapshot: (snapshot: ExtendedSnapshot) => void,
   onConnection: (connected: boolean) => void,
   onInventory?: (inventory: LiveInventory) => void,
+  onSandbox?: (sandbox: DemoSandboxState) => void,
 ) {
   const stream = new EventSource("/api/events");
   stream.addEventListener("snapshot", (event) => {
@@ -75,6 +76,15 @@ export function subscribe(
       return;
     }
     onInventory?.(parsed);
+  });
+  stream.addEventListener("demo-sandbox", (event) => {
+    let parsed: DemoSandboxState;
+    try {
+      parsed = JSON.parse((event as MessageEvent).data) as DemoSandboxState;
+    } catch {
+      return;
+    }
+    onSandbox?.(parsed);
   });
   return () => stream.close();
 }

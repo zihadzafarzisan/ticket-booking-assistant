@@ -10,7 +10,6 @@ import { getTimeSlot, type TimeSlot } from "../../packages/core/src";
 import BookingPreferences from "./BookingPreferences";
 import ExactSeatPicker from "./ExactSeatPicker";
 import {
-  SEAT_CATEGORY_OPTIONS,
   parseLocalDateTimeInput,
   toLocalDateTimeInput,
   type ExtendedTaskInput,
@@ -57,18 +56,13 @@ export default function MovieBooking({
   const [together, setTogether] = useState(true);
   const [allowedRows, setAllowedRows] = useState<string[]>([]);
   const [preferredTimes, setPreferredTimes] = useState<TimeSlot[]>([]);
-  const [preferredHall, setPreferredHall] = useState("");
-  const [preferredShowtime, setPreferredShowtime] = useState("");
   const [targetSeats, setTargetSeats] = useState<string[]>([]);
   const [exactSeatsOnly, setExactSeatsOnly] = useState(false);
   const [refreshBrowserPage, setRefreshBrowserPage] = useState(true);
-  const [intervalSeconds, setIntervalSeconds] = useState(1);
+  const [intervalSeconds, setIntervalSeconds] = useState(2);
   const [schedule, setSchedule] = useState("");
   const [preferredCategory, setPreferredCategory] =
     useState<ExtendedTaskInput["preferredCategory"]>("any");
-  const [rowPreference, setRowPreference] =
-    useState<ExtendedTaskInput["rowPreference"]>("center");
-  const [showSeatPrefs, setShowSeatPrefs] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const minSchedule = toLocalDateTimeInput(new Date());
@@ -228,10 +222,8 @@ export default function MovieBooking({
         scheduledAt,
         allowedRows,
         preferredTimes,
-        preferredHall: preferredHall.trim() || undefined,
-        preferredShowtime: preferredShowtime.trim() || undefined,
         preferredCategory,
-        rowPreference,
+        rowPreference: "center",
         strategy: "best",
         keepTogether: together,
         targetSeats: finalTargetSeats,
@@ -265,8 +257,8 @@ export default function MovieBooking({
             <span className="eyebrow">YOUR MOVIE NIGHT</span>
             <h2>{movie.title}</h2>
             <p>
-              Choose your date, exact seats, rows, times and locations. Your bot
-              handles the seat search.
+              Choose your date, showtime, hall tier, rows, and optional exact
+              seats. Your bot handles the rest.
             </p>
           </div>
           <button
@@ -345,6 +337,20 @@ export default function MovieBooking({
               />
             </label>
           </div>
+          {count > 10 && (
+            <div
+              className="seat-limit-warning"
+              data-testid="seat-limit-warning"
+              role="note"
+            >
+              <Icon name="bell" size={15} />
+              <span>
+                Star Cineplex allows up to 10 seats per online booking. For more
+                than 10 seats, split into 2 simultaneous missions (e.g. 7 + 7 or
+                10 + 4).
+              </span>
+            </div>
+          )}
           <section className="field">
             <div className="label-row">
               <span>Locations</span>
@@ -391,31 +397,11 @@ export default function MovieBooking({
           <BookingPreferences
             allowedRows={allowedRows}
             preferredTimes={preferredTimes}
+            preferredCategory={preferredCategory}
             onRowsChange={setAllowedRows}
             onTimesChange={setPreferredTimes}
+            onCategoryChange={setPreferredCategory}
           />
-          <div className="form-row">
-            <label className="field">
-              Preferred hall <span className="muted">(optional)</span>
-              <input
-                data-testid="preferred-hall-input"
-                type="text"
-                maxLength={100}
-                placeholder="IMAX, VIP, Hall 1 (optional)"
-                value={preferredHall}
-                onChange={(event) => setPreferredHall(event.target.value)}
-              />
-            </label>
-            <label className="field">
-              Exact showtime <span className="muted">(optional · 24h)</span>
-              <input
-                data-testid="preferred-showtime-input"
-                type="time"
-                value={preferredShowtime}
-                onChange={(event) => setPreferredShowtime(event.target.value)}
-              />
-            </label>
-          </div>
           <ExactSeatPicker
             targetSeats={targetSeats}
             exactSeatsOnly={exactSeatsOnly}
@@ -452,7 +438,7 @@ export default function MovieBooking({
                       : availability.state === "unpublished"
                         ? "Cineplex has not published shows for these choices. This does not mean the date is sold out."
                         : "Choose another date or watch these choices for a sales opening."
-                : "The last snapshot cannot confirm instant tickets. Refresh Live Cineplex for instant booking, or arm a 1s drop monitor below."}
+                : "The last snapshot cannot confirm instant tickets. Refresh Live Cineplex for instant booking, or arm a 2s drop monitor below."}
             </p>
             {!canBook && (
               <p className="booking-opening">
@@ -493,8 +479,8 @@ export default function MovieBooking({
                     setIntervalSeconds(Number(event.target.value))
                   }
                 >
-                  <option value="1">1 second (Drop sniper)</option>
-                  <option value="2.5">2.5 seconds</option>
+                  <option value="2">2 seconds (Drop sniper)</option>
+                  <option value="1">1 second (Fastest)</option>
                   <option value="5">5 seconds</option>
                   <option value="10">10 seconds</option>
                   <option value="30">30 seconds</option>
@@ -511,60 +497,6 @@ export default function MovieBooking({
                   onChange={(event) => setSchedule(event.target.value)}
                 />
               </label>
-            </div>
-          )}
-          <button
-            type="button"
-            className="advanced-toggle"
-            aria-expanded={showSeatPrefs}
-            onClick={() => setShowSeatPrefs(!showSeatPrefs)}
-          >
-            <Icon name="settings" size={16} />
-            Seat tier & row preferences
-            <Icon
-              name="chevron"
-              size={15}
-              className={showSeatPrefs ? "rotate" : ""}
-            />
-          </button>
-          {showSeatPrefs && (
-            <div className="advanced-fields">
-              <div className="form-row">
-                <label className="field">
-                  Seat tier
-                  <select
-                    value={preferredCategory}
-                    onChange={(event) =>
-                      setPreferredCategory(
-                        event.target
-                          .value as ExtendedTaskInput["preferredCategory"],
-                      )
-                    }
-                  >
-                    {SEAT_CATEGORY_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field">
-                  Row preference
-                  <select
-                    value={rowPreference}
-                    onChange={(event) =>
-                      setRowPreference(
-                        event.target
-                          .value as ExtendedTaskInput["rowPreference"],
-                      )
-                    }
-                  >
-                    <option value="center">Best centered seats</option>
-                    <option value="front">Front rows first</option>
-                    <option value="back">Back rows first</option>
-                  </select>
-                </label>
-              </div>
             </div>
           )}
           {!!availability.shows.length && (
@@ -651,7 +583,7 @@ export default function MovieBooking({
             <p>
               {canBook
                 ? "Your bot will use the connected browser, select the seats and continue toward the payment gateway. You complete login challenges, required checkout details and payment."
-                : "Watching checks this exact movie, date, seat count, rows, time slots and locations every 1 second. When tickets become available, the bot uses your connected browser to select seats and open payment."}
+                : `Watching checks this exact movie, date, seat count, rows, time slots and locations every ${intervalSeconds} second${intervalSeconds === 1 ? "" : "s"} (live status prints in your terminal). When tickets become available, the bot uses your connected browser to select seats and open payment.`}
             </p>
           </div>
           {error && (
@@ -674,7 +606,7 @@ export default function MovieBooking({
                 onClick={() => void submitTask(true)}
               >
                 <Icon name="bolt" size={15} />
-                Arm 1s drop monitor
+                Arm 2s drop monitor
               </button>
             )}
             <button

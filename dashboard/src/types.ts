@@ -1,6 +1,8 @@
 import type {
   BotTask,
   Candidate,
+  DemoSandboxSeat,
+  DemoSandboxState,
   Handoff,
   HandoffReason,
   PageRefreshResult,
@@ -13,6 +15,8 @@ import type {
 export type {
   BotTask,
   Candidate,
+  DemoSandboxSeat,
+  DemoSandboxState,
   Handoff,
   HandoffReason,
   PageRefreshResult,
@@ -58,14 +62,14 @@ export const SEAT_CATEGORY_OPTIONS: ReadonlyArray<{
   label: string;
 }> = [
   { value: "any", label: "Any tier" },
-  { value: "regular", label: "Regular" },
-  { value: "standard", label: "Standard" },
+  { value: "regular", label: "Regular (Standard)" },
   { value: "premium", label: "Premium" },
   { value: "vip", label: "VIP" },
+  { value: "semi-recliner", label: "Semi-Recliner" },
   { value: "lounger", label: "Lounger" },
   { value: "couple", label: "Couple" },
   { value: "wheelchair", label: "Wheelchair" },
-  { value: "semi-recliner", label: "Semi-Recliner" },
+  { value: "standard", label: "Standard" },
 ];
 
 export function normalizeSeatLabel(raw: string): string | null {

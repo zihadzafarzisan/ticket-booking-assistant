@@ -121,7 +121,7 @@ export default function ExactSeatPicker({
         <small>
           {hasTargetSeats
             ? `${targetSeats.length} exact seat${targetSeats.length === 1 ? "" : "s"} locked in (${targetSeats.join(", ")}). Seat count synced automatically.`
-            : "Leave blank to let the bot pick the best available seats in your preferred rows."}
+            : "Optional — leave blank and the bot will take as many seats as you requested starting from your chosen rows (with automatic E → F → G fallback)."}
         </small>
       </div>
 
@@ -209,7 +209,7 @@ export default function ExactSeatPicker({
                 ? "Select at least 1 exact seat above to enable strict exact-only mode."
                 : exactSeatsOnly
                   ? "Only accept your exact selected seats. If any seat is taken mid-click, roll back cleanly and keep retrying."
-                  : "Try your exact seats first; if unavailable, automatically grab the best contiguous block in your preferred rows."}
+                  : "Try your exact seats first; if unavailable, automatically grab available seats starting in your preferred rows (with E → F → G fallback)."}
             </small>
             {hasTargetSeats &&
               exactSeatsOnly &&
@@ -231,9 +231,9 @@ export default function ExactSeatPicker({
               onChange={(e) => onRefreshBrowserPageChange(e.target.checked)}
             />
             <span>
-              <strong>Live Cineplex page refresh (1s)</strong>
+              <strong>Live Cineplex page refresh</strong>
               <small>
-                Keep a pre-warmed Cineplex tab refreshing every 1 second
+                Keep a pre-warmed Cineplex tab refreshing on every check
                 alongside API checks for instant ticket-drop detection.
               </small>
             </span>

@@ -1,21 +1,26 @@
 import { TIME_SLOT_CONFIG, type TimeSlot } from "../../packages/core/src";
+import { SEAT_CATEGORY_OPTIONS, type ExtendedTaskInput } from "./types";
 
 export default function BookingPreferences({
   allowedRows,
   preferredTimes,
+  preferredCategory,
   onRowsChange,
   onTimesChange,
+  onCategoryChange,
 }: {
   allowedRows: string[];
   preferredTimes: TimeSlot[];
+  preferredCategory?: ExtendedTaskInput["preferredCategory"];
   onRowsChange(rows: string[]): void;
   onTimesChange(times: TimeSlot[]): void;
+  onCategoryChange?(category: ExtendedTaskInput["preferredCategory"]): void;
 }) {
   return (
     <>
       <section className="field" aria-label="Preferred showtimes">
         <div className="label-row">
-          <span>Preferred showtimes</span>
+          <span>Showtime</span>
           <button
             type="button"
             className="text-button"
@@ -50,9 +55,34 @@ export default function BookingPreferences({
             : "Any showtime. Times are in Dhaka time."}
         </small>
       </section>
+      {onCategoryChange && (
+        <label className="field">
+          Hall / Seat tier
+          <select
+            data-testid="hall-tier-select"
+            aria-label="Hall / seat tier"
+            value={preferredCategory ?? "any"}
+            onChange={(event) =>
+              onCategoryChange(
+                event.target.value as ExtendedTaskInput["preferredCategory"],
+              )
+            }
+          >
+            {SEAT_CATEGORY_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <small>
+            Filter by Star Cineplex seat or hall tier (e.g. Regular (Standard),
+            Premium, VIP, Semi-Recliner), or leave on Any tier.
+          </small>
+        </label>
+      )}
       <section className="field" aria-label="Seat rows">
         <div className="label-row">
-          <span>Seat rows</span>
+          <span>Starting / preferred rows</span>
           <button
             type="button"
             className="text-button"
@@ -102,8 +132,8 @@ export default function BookingPreferences({
         </div>
         <small>
           {allowedRows.length
-            ? "Only selected rows will be used. Row availability is verified in your browser."
-            : "Any available row. Row availability is verified in your browser."}
+            ? "Starts in your selected row(s). If not enough seats are free there, the bot checks up to 3 nearby rows behind (e.g. E → F → G → H) and won't jump across the whole hall to distant rows."
+            : "Any available row. Pick starting row(s) above to start there and check up to 3 nearby rows behind (E → F → G → H) without jumping to distant rows."}
         </small>
       </section>
     </>

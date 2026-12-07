@@ -137,12 +137,13 @@ export default function LiveCineplex({
       targetDate: matching?.date || date || today,
       source: "live",
       mode: isOpen ? "instant" : "monitor",
-      intervalSeconds: 1,
+      intervalSeconds: 2,
       refreshBrowserPage: !isOpen,
       locationIds: chosenBranch ? [chosenBranch.locationId] : [],
       preferredTimes: exact && matching ? [getTimeSlot(matching.time)] : [],
       ...(exact && matching ? { targetShowId: matching.id } : {}),
       autoReserve: true,
+      openPaymentGateway: true,
     });
   };
   const chooseMovie = (movie: LiveMovie) => {
@@ -222,7 +223,7 @@ export default function LiveCineplex({
             <p>
               {inventory.error ||
                 "The last successful update is too old to treat as current."}{" "}
-              Instant booking shortcuts wait for a fresh update, while 1s drop
+              Instant booking shortcuts wait for a fresh update, while 2s drop
               monitors can still be armed.
             </p>
           </div>
@@ -678,7 +679,7 @@ export default function LiveCineplex({
                         disabled={!connected}
                         onClick={() => seed(show.movie as LiveMovie, show, true)}
                       >
-                        Target drop (1s)
+                        Target drop (2s)
                         <Icon name="bolt" size={13} />
                       </button>
                     ) : (

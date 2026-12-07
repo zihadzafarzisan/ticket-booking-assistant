@@ -11,7 +11,6 @@ import { Icon } from "./icons";
 import BookingPreferences from "./BookingPreferences";
 import ExactSeatPicker from "./ExactSeatPicker";
 import {
-  SEAT_CATEGORY_OPTIONS,
   parseLocalDateTimeInput,
   toLocalDateTimeInput,
   type ExtendedTaskInput,
@@ -52,7 +51,7 @@ export default function TaskForm({
     requiredSeats: 2,
     mode: initialMode,
     source: initialSource,
-    intervalSeconds: 1,
+    intervalSeconds: 2,
     allowedRows: ["B", "C", "D", "E", "F"],
     preferredTimes: ["afternoon", "evening"],
     locationIds: [
@@ -69,8 +68,6 @@ export default function TaskForm({
     openPaymentGateway: true,
     targetSeats: [],
     exactSeatsOnly: false,
-    preferredHall: "",
-    preferredShowtime: "",
     refreshBrowserPage:
       initial?.refreshBrowserPage ??
       (initialMode === "monitor" && initialSource === "live"),
@@ -97,7 +94,6 @@ export default function TaskForm({
   const [schedule, setSchedule] = useState(() =>
     initial?.scheduledAt ? toLocalDateTimeInput(initial.scheduledAt) : "",
   );
-  const [advanced, setAdvanced] = useState(false);
   const [error, setError] = useState("");
   const minSchedule = toLocalDateTimeInput(new Date());
 
@@ -247,11 +243,13 @@ export default function TaskForm({
       await onCreate({
         ...form,
         requiredSeats: parsedCount,
+        rowPreference: "center",
+        strategy: "best",
+        preferredHall: undefined,
+        preferredShowtime: undefined,
         targetSeats,
         exactSeatsOnly,
         refreshBrowserPage: Boolean(form.refreshBrowserPage),
-        preferredHall: form.preferredHall?.trim() || undefined,
-        preferredShowtime: form.preferredShowtime?.trim() || undefined,
         scheduledAt,
       });
     } catch (err) {
@@ -328,7 +326,7 @@ export default function TaskForm({
                   <small>
                     {mode === "instant"
                       ? "Find available seats now"
-                      : "Keep watching every 1s until seats open"}
+                      : `Keep watching every ${form.intervalSeconds}s until seats open`}
                   </small>
                 </span>
                 {form.mode === mode && <Icon name="check" size={16} />}
@@ -378,6 +376,20 @@ export default function TaskForm({
               />
             </label>
           </div>
+          {form.source === "live" && form.requiredSeats > 10 && (
+            <div
+              className="seat-limit-warning"
+              data-testid="seat-limit-warning"
+              role="note"
+            >
+              <Icon name="bell" size={15} />
+              <span>
+                Star Cineplex allows up to 10 seats per online booking. For more
+                than 10 seats, split into 2 simultaneous missions (e.g. 7 + 7 or
+                10 + 4).
+              </span>
+            </div>
+          )}
           {availability && (
             <section
               className="booking-availability"
@@ -443,31 +455,13 @@ export default function TaskForm({
           <BookingPreferences
             allowedRows={form.allowedRows}
             preferredTimes={form.preferredTimes}
+            preferredCategory={form.preferredCategory}
             onRowsChange={(rows) => update("allowedRows", rows)}
             onTimesChange={(times) => update("preferredTimes", times)}
+            onCategoryChange={(category) =>
+              update("preferredCategory", category)
+            }
           />
-          <div className="form-row">
-            <label className="field">
-              Preferred hall <span className="muted">(optional)</span>
-              <input
-                data-testid="preferred-hall-input"
-                type="text"
-                maxLength={100}
-                placeholder="IMAX, VIP, Hall 1 (optional)"
-                value={form.preferredHall ?? ""}
-                onChange={(e) => update("preferredHall", e.target.value)}
-              />
-            </label>
-            <label className="field">
-              Exact showtime <span className="muted">(optional · 24h)</span>
-              <input
-                data-testid="preferred-showtime-input"
-                type="time"
-                value={form.preferredShowtime ?? ""}
-                onChange={(e) => update("preferredShowtime", e.target.value)}
-              />
-            </label>
-          </div>
           <ExactSeatPicker
             targetSeats={form.targetSeats || []}
             exactSeatsOnly={Boolean(form.exactSeatsOnly)}
@@ -491,8 +485,8 @@ export default function TaskForm({
                     update("intervalSeconds", Number(e.target.value))
                   }
                 >
-                  <option value="1">1 second (Drop sniper)</option>
-                  <option value="2.5">2.5 seconds</option>
+                  <option value="2">2 seconds (Drop sniper)</option>
+                  <option value="1">1 second (Fastest)</option>
                   <option value="5">5 seconds</option>
                   <option value="10">10 seconds</option>
                   <option value="30">30 seconds</option>
@@ -510,104 +504,19 @@ export default function TaskForm({
               </label>
             </div>
           )}
-          <button
-            type="button"
-            className="advanced-toggle"
-            aria-expanded={advanced}
-            onClick={() => setAdvanced(!advanced)}
-          >
-            <Icon name="settings" size={16} />
-            Seating & automation
-            <Icon
-              name="chevron"
-              size={15}
-              className={advanced ? "rotate" : ""}
+          <label className="check-row">
+            <input
+              type="checkbox"
+              checked={form.keepTogether}
+              onChange={(e) => update("keepTogether", e.target.checked)}
             />
-          </button>
-          {advanced && (
-            <div className="advanced-fields">
-              <div className="form-row">
-                <label className="field">
-                  Seat tier
-                  <select
-                    value={form.preferredCategory}
-                    onChange={(e) =>
-                      update(
-                        "preferredCategory",
-                        e.target.value as ExtendedTaskInput["preferredCategory"],
-                      )
-                    }
-                  >
-                    {SEAT_CATEGORY_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="field">
-                  Row preference
-                  <select
-                    value={form.rowPreference}
-                    onChange={(e) =>
-                      update(
-                        "rowPreference",
-                        e.target.value as ExtendedTaskInput["rowPreference"],
-                      )
-                    }
-                  >
-                    <option value="center">Best centered seats</option>
-                    <option value="front">Front rows first</option>
-                    <option value="back">Back rows first</option>
-                  </select>
-                </label>
-              </div>
-              <label className="field">
-                Booking strategy
-                <select
-                  value={form.strategy}
-                  onChange={(e) =>
-                    update(
-                      "strategy",
-                      e.target.value as ExtendedTaskInput["strategy"],
-                    )
-                  }
-                >
-                  <option value="best">Best matching show</option>
-                  <option value="each_location">
-                    One show per selected branch
-                  </option>
-                </select>
-              </label>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={form.keepTogether}
-                  onChange={(e) => update("keepTogether", e.target.checked)}
-                />
-                <span>
-                  <strong>Keep all seats together</strong>
-                  <small>
-                    Turn off to allow seats across separate blocks or rows.
-                  </small>
-                </span>
-              </label>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={form.autoReserve}
-                  onChange={(e) => update("autoReserve", e.target.checked)}
-                />
-                <span>
-                  <strong>Automatically select seats</strong>
-                  <small>
-                    Open the bot browser and continue to checkout when a match
-                    is found.
-                  </small>
-                </span>
-              </label>
-            </div>
-          )}
+            <span>
+              <strong>Keep seats together</strong>
+              <small>
+                Turn off to allow seats across separate blocks or rows.
+              </small>
+            </span>
+          </label>
           <div
             className={`demo-switch ${form.source === "demo" ? "is-demo" : ""}`}
           >
