@@ -1,5 +1,44 @@
-import type { LiveInventory } from "../../bot/src/live-types";
+import type {
+  LiveBranch,
+  LiveHall,
+  LiveInventory,
+  LiveSeatMapLayout,
+} from "../../bot/src/live-types";
 import type { DemoSandboxState, ExtendedSnapshot } from "./types";
+
+export interface LiveHallsResponse {
+  status: LiveInventory["status"];
+  fetchedAt?: string;
+  branches: LiveBranch[];
+  halls: LiveHall[];
+}
+
+export async function fetchLiveHalls(filter?: {
+  locationId?: string;
+  venueId?: string;
+}): Promise<LiveHallsResponse> {
+  const params = new URLSearchParams();
+  if (filter?.locationId) params.set("locationId", filter.locationId);
+  if (filter?.venueId) params.set("venueId", filter.venueId);
+  const query = params.toString();
+  return api<LiveHallsResponse>(`/live/halls${query ? `?${query}` : ""}`);
+}
+
+export async function fetchLiveSeatMap(ref: {
+  seatMapId?: string;
+  hallId?: string;
+  showId?: string;
+}): Promise<LiveSeatMapLayout> {
+  if (ref.seatMapId) {
+    return api<LiveSeatMapLayout>(
+      `/live/seat-map/${encodeURIComponent(ref.seatMapId)}`,
+    );
+  }
+  const params = new URLSearchParams();
+  if (ref.hallId) params.set("hallId", ref.hallId);
+  else if (ref.showId) params.set("showId", ref.showId);
+  return api<LiveSeatMapLayout>(`/live/seat-map?${params.toString()}`);
+}
 
 export async function api<T = unknown>(
   path: string,

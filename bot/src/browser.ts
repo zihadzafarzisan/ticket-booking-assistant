@@ -2210,6 +2210,8 @@ export function readLiveSeats() {
     "couple",
     "wheelchair",
     "semi-recliner",
+    "recliner",
+    "royal",
   ]);
   const hasClassKeyword = (
     classValue: string,

@@ -326,6 +326,8 @@ export function validateTask(value: unknown): TaskInput {
         "couple",
         "wheelchair",
         "semi-recliner",
+        "recliner",
+        "royal",
       ],
       "any",
     ),

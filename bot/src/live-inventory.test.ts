@@ -1,7 +1,14 @@
-import { describe, expect, it } from "vitest";
-import { LiveInventoryService, ticketStatus } from "./live-inventory";
+import { describe, expect, it, vi } from "vitest";
+import { once } from "node:events";
+import {
+  LiveInventoryService,
+  normalizeSeatMapLayout,
+  ticketStatus,
+} from "./live-inventory";
 import { LiveStarCineplexAdapter } from "./live-adapter";
 import { inventoryFixture } from "./testing/live-fixture";
+import { createBotServer } from "./server";
+import type { BotRunner } from "./runner";
 import type { LiveShow } from "./live-types";
 
 const now = Date.parse("2026-11-16T06:00:00Z");
@@ -405,5 +412,219 @@ describe("live Star Cineplex inventory", () => {
     expect(data.shows.find((s) => s.id === "show-open")?.screenType).toBe(
       "imax",
     );
+  });
+
+  it("normalizes interleaved sections, orientation reversal, non-1 starting columns, and aisle gaps accurately", () => {
+    // Mirrors Bashundhara / SKS Tower interleaved Semi Recliner row + Centrepoint col>=3 + R->L visual order
+    const layout = normalizeSeatMapLayout(
+      "map-interleaved",
+      {
+        id: "map-interleaved",
+        hallId: "hall-1-id",
+        name: "Hall 1 Seat Map",
+        orientation: { reverseRowOrder: true, reverseColumnOrder: true },
+        sections: [
+          {
+            name: "Premium",
+            category: "premium",
+            price: 50000,
+            rows: [
+              {
+                rowLabel: "F",
+                rowIndex: 0,
+                seats: [
+                  { label: "F1", column: 3, width: 1, wheelchair: false },
+                  { label: "F2", column: 4, width: 1, wheelchair: false },
+                  // column 5 gap
+                  { label: "F3", column: 6, width: 1, wheelchair: false },
+                ],
+              },
+              {
+                rowLabel: "A",
+                rowIndex: 2,
+                seats: [
+                  { label: "A1", column: 3, width: 1, wheelchair: false },
+                  { label: "A2", column: 4, width: 1, wheelchair: false },
+                  { label: "A3", column: 6, width: 1, wheelchair: false },
+                ],
+              },
+            ],
+          },
+          {
+            name: "Semi Recliner",
+            category: "semi-recliner",
+            price: 60000,
+            rows: [
+              {
+                rowLabel: "E",
+                rowIndex: 1,
+                seats: [
+                  { label: "E1", column: 4, width: 1, wheelchair: false },
+                  { label: "E2", column: 6, width: 1, wheelchair: false },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      { branchName: "Star Cineplex (Bashundhara City)", locationId: "bashundhara" },
+    );
+
+    expect(layout.hallName).toBe("Hall 1");
+    expect(layout.hallNumber).toBe(1);
+    expect(layout.totalSeats).toBe(8);
+    expect(layout.rowCount).toBe(3);
+    // Columns 3..6 -> 4 columns (no phantom columns 1..2)
+    expect(layout.columnCount).toBe(4);
+    // reverseRowOrder=true puts highest rowIndex (A) at top -> A, E, F
+    expect(layout.rows).toEqual(["A", "E", "F"]);
+    expect(layout.categories).toEqual(["premium", "semi-recliner"]);
+    // Interleaved Semi Recliner splits Premium into 3 visual bands
+    expect(layout.sections.map((s) => `${s.name}:${s.rows.map((r) => r.label).join(",")}`)).toEqual([
+      "Premium:A",
+      "Semi Recliner:E",
+      "Premium:F",
+    ]);
+    // reverseColumnOrder=true puts col 6 on the left, col 5 gap, then col 4, col 3
+    expect(
+      layout.sections[0].rows[0].cells.map((c) =>
+        c.type === "seat" ? c.normalizedLabel : "GAP",
+      ),
+    ).toEqual(["A3", "GAP", "A2", "A1"]);
+    expect(layout.sections[1].price).toBe(600);
+  });
+
+  it("enriches LiveHall catalog, caches seat maps, and serves /api/live/halls and /api/live/seat-map endpoints", async () => {
+    const fixture = inventoryFixture();
+    const inventory = service(fixture);
+    await inventory.refresh();
+
+    // Enriched halls should already have real metadata from load() with 0 extra fetches
+    const snap = inventory.snapshot();
+    const hall1 = snap.halls.find((h) => h.id === "hall-one");
+    const hall2 = snap.halls.find((h) => h.id === "hall-two");
+    expect(hall1).toMatchObject({
+      hallNumber: 1,
+      locationId: "bashundhara",
+      seatMapId: "map-one",
+      totalSeats: 30,
+      rowCount: 3,
+      rows: ["D", "E", "F"],
+      categories: ["regular", "semi-recliner"],
+      screenTypes: ["2d"],
+    });
+    expect(hall2).toMatchObject({
+      locationId: "sony-square",
+      seatMapId: "map-two",
+      totalSeats: 30,
+      rowCount: 3,
+      rows: ["D", "E", "F"],
+      categories: ["vip"],
+    });
+
+    const fetchesBefore = fixture.requests.filter((u) =>
+      u.includes("/seat-maps/"),
+    ).length;
+    const cachedMap = await inventory.getSeatMap("map-one");
+    expect(cachedMap.hallName).toBe("Hall 1");
+    expect(cachedMap.branchName).toBe("Star Cineplex (Bashundhara City)");
+    expect(cachedMap.locationId).toBe("bashundhara");
+    expect(
+      fixture.requests.filter((u) => u.includes("/seat-maps/")).length,
+    ).toBe(fetchesBefore);
+
+    // LiveStarCineplexAdapter.getSeatMap() must reuse inventory's cached layout without calling global fetch
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const adapter = new LiveStarCineplexAdapter(inventory);
+      const showOpen = snap.shows.find((s) => s.id === "show-open")!;
+      const seatMap = await adapter.getSeatMap(showOpen);
+      expect(seatMap.rows.get("E")).toHaveLength(10);
+      // Aisle gap at column 5 must split adjacency between E4 (col 4) and E5 (col 6)
+      const e4 = seatMap.rows.get("E")!.find((s) => s.label === "E4")!;
+      expect(e4.adjacentSeatIds).not.toContain("E-E5");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    const runner = {
+      snapshot: () => ({
+        tasks: [],
+        browser: { connected: false, pages: 0, headless: true },
+        startedAt: new Date(now).toISOString(),
+        version: "0.2.0",
+      }),
+    } as unknown as BotRunner;
+    const { server, closeEvents } = createBotServer(runner, { inventory });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("No server address");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // GET /api/live/halls + locationId filter
+      const hallsRes = await fetch(`${baseUrl}/api/live/halls`);
+      expect(hallsRes.status).toBe(200);
+      const hallsJson = await hallsRes.json();
+      expect(hallsJson.halls).toHaveLength(2);
+      expect(hallsJson.branches).toHaveLength(2);
+
+      const filteredRes = await fetch(
+        `${baseUrl}/api/live/halls?locationId=bashundhara`,
+      );
+      expect(filteredRes.status).toBe(200);
+      const filteredJson = await filteredRes.json();
+      expect(filteredJson.halls.map((h: { id: string }) => h.id)).toEqual([
+        "hall-one",
+      ]);
+
+      // GET /api/live/seat-map/:seatMapId
+      const byIdRes = await fetch(`${baseUrl}/api/live/seat-map/map-one`);
+      expect(byIdRes.status).toBe(200);
+      const byIdJson = await byIdRes.json();
+      expect(byIdJson.seatMapId).toBe("map-one");
+      expect(byIdJson.sections).toHaveLength(2);
+      expect(byIdJson.sections[0].rows[0].cells[4]).toMatchObject({
+        type: "gap",
+        column: 5,
+      });
+
+      // GET /api/live/seat-map?hallId=... and ?showId=...
+      const byHallRes = await fetch(
+        `${baseUrl}/api/live/seat-map?hallId=hall-two`,
+      );
+      expect(byHallRes.status).toBe(200);
+      const byHallJson = await byHallRes.json();
+      expect(byHallJson.seatMapId).toBe("map-two");
+      expect(byHallJson.orientation.reverseColumnOrder).toBe(true);
+      expect(byHallJson.sections[0].rows[0].cells[0].normalizedLabel).toBe(
+        "D10",
+      );
+
+      const byShowRes = await fetch(
+        `${baseUrl}/api/live/seat-map?showId=show-open`,
+      );
+      expect(byShowRes.status).toBe(200);
+      expect((await byShowRes.json()).seatMapId).toBe("map-one");
+
+      // Error handling: 400 on missing/invalid ID, 404 on unknown seatMapId/hallId
+      expect((await fetch(`${baseUrl}/api/live/seat-map`)).status).toBe(400);
+      expect(
+        (await fetch(`${baseUrl}/api/live/seat-map/bad%20id!`)).status,
+      ).toBe(400);
+      expect(
+        (await fetch(`${baseUrl}/api/live/seat-map/nonexistent-map`)).status,
+      ).toBe(404);
+      expect(
+        (await fetch(`${baseUrl}/api/live/seat-map?hallId=unknown-hall`))
+          .status,
+      ).toBe(404);
+    } finally {
+      closeEvents();
+      server.closeAllConnections?.();
+      await new Promise<void>((done) => server.close(() => done()));
+    }
   });
 });

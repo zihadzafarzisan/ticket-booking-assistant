@@ -6,7 +6,11 @@ import {
 import { readFile, stat } from "node:fs/promises";
 import { resolve, sep, extname } from "node:path";
 import type { BotRunner } from "./runner";
-import type { LiveInventoryService } from "./live-inventory";
+import {
+  SEAT_MAP_ID_PATTERN,
+  SeatMapNotFoundError,
+  type LiveInventoryService,
+} from "./live-inventory";
 import type { CredentialStore } from "./credentials";
 import type { BotNotifier } from "./notifier";
 import {
@@ -133,6 +137,82 @@ export function createBotServer(
               "The live inventory service is unavailable.",
             );
           json(res, 200, options.inventory.snapshot());
+          return;
+        }
+        if (req.method === "GET" && route === "/api/live/halls") {
+          if (!options.inventory)
+            throw new HttpError(
+              503,
+              "The live inventory service is unavailable.",
+            );
+          const snap = options.inventory.snapshot();
+          const locationFilter = url.searchParams.get("locationId")?.trim();
+          const venueFilter = url.searchParams.get("venueId")?.trim();
+          const halls = snap.halls.filter(
+            (hall) =>
+              (!locationFilter || hall.locationId === locationFilter) &&
+              (!venueFilter || hall.branchId === venueFilter),
+          );
+          json(res, 200, {
+            status: snap.status,
+            ...(snap.fetchedAt ? { fetchedAt: snap.fetchedAt } : {}),
+            branches: snap.branches,
+            halls,
+          });
+          return;
+        }
+        const seatMapMatch = route.match(/^\/api\/live\/seat-map(?:\/([^/]+))?$/);
+        if (req.method === "GET" && seatMapMatch) {
+          if (!options.inventory)
+            throw new HttpError(
+              503,
+              "The live inventory service is unavailable.",
+            );
+          let pathId: string | undefined;
+          if (seatMapMatch[1]) {
+            try {
+              pathId = decodeURIComponent(seatMapMatch[1]).trim();
+            } catch {
+              throw new HttpError(400, "Invalid seat map ID.");
+            }
+          }
+          const querySeatMapId = url.searchParams.get("seatMapId")?.trim() || undefined;
+          const queryHallId = url.searchParams.get("hallId")?.trim() || undefined;
+          const queryShowId = url.searchParams.get("showId")?.trim() || undefined;
+          const directId = pathId || querySeatMapId;
+          if (!directId && !queryHallId && !queryShowId) {
+            throw new HttpError(
+              400,
+              "Provide a seatMapId, hallId, or showId.",
+            );
+          }
+          if (directId && !SEAT_MAP_ID_PATTERN.test(directId)) {
+            throw new HttpError(400, "Invalid seat map ID.");
+          }
+          const resolvedId = directId
+            ? directId
+            : options.inventory.resolveSeatMapId({
+                hallId: queryHallId,
+                showId: queryShowId,
+              });
+          if (!resolvedId) {
+            throw new HttpError(404, "Seat map not found for the requested hall or show.");
+          }
+          try {
+            const layout = await options.inventory.getSeatMap(resolvedId);
+            json(res, 200, layout);
+          } catch (error) {
+            if (error instanceof SeatMapNotFoundError) {
+              throw new HttpError(404, "Seat map not found.");
+            }
+            if ((error as Error).message === "Invalid seat map ID.") {
+              throw new HttpError(400, "Invalid seat map ID.");
+            }
+            throw new HttpError(
+              502,
+              `Could not fetch Star Cineplex seat map: ${(error as Error).message}`,
+            );
+          }
           return;
         }
         if (req.method === "GET" && route === "/api/demo-sandbox") {

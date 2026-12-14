@@ -5825,6 +5825,363 @@ h1 {
   }
 }
 
+/* Real Star Cineplex Hall & Interactive Seat Map */
+.seat-map-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--ink-2);
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+.seat-map-status.is-error {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+}
+
+.real-seat-map {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+}
+
+.real-seat-map-header {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.real-seat-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+  padding-bottom: 6px;
+}
+
+.real-seat-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: max-content;
+}
+
+.real-seat-section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px 10px;
+  background: var(--bg);
+}
+
+.real-seat-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--border-strong);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ink-2);
+}
+
+.real-seat-section-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.real-seat-section-name small {
+  font-weight: 500;
+  color: var(--muted);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.real-seat-section-price {
+  font-variant-numeric: tabular-nums;
+  color: var(--purple);
+  font-weight: 700;
+}
+
+.real-seat-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.real-seat-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.real-seat-cells {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.real-seat-cell {
+  min-width: 28px;
+  width: 28px;
+  height: 24px;
+  padding: 0 2px;
+  font-size: 9px;
+  font-weight: 600;
+  border-radius: var(--radius-seat);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.real-seat-map.is-wide .real-seat-cell {
+  min-width: 24px;
+  width: 24px;
+  height: 22px;
+  font-size: 8px;
+}
+
+.seat-picker-gap {
+  display: inline-block;
+  width: 14px;
+  min-width: 14px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.real-seat-map.is-wide .seat-picker-gap {
+  width: 10px;
+  min-width: 10px;
+}
+
+/* 7 Star Cineplex Real Seat Categories */
+.real-seat-cell.cat-regular,
+.real-seat-cell.cat-standard {
+  background: #f8fafc;
+  border-color: #94a3b8;
+  color: #1e293b;
+}
+
+.real-seat-cell.cat-premium {
+  background: #f5f0f7;
+  border-color: #ad83bd;
+  color: #5b2570;
+}
+
+.real-seat-cell.cat-semi-recliner {
+  background: #fef3c7;
+  border-color: #d97706;
+  color: #92400e;
+}
+
+.real-seat-cell.cat-recliner {
+  background: #ffedd5;
+  border-color: #c2410c;
+  color: #7c2d12;
+}
+
+.real-seat-cell.cat-vip {
+  background: #fee2e2;
+  border-color: #dc2626;
+  color: #991b1b;
+}
+
+.real-seat-cell.cat-lounger {
+  background: #ccfbf1;
+  border-color: #0d9488;
+  color: #115e59;
+}
+
+.real-seat-cell.cat-royal {
+  background: #e0e7ff;
+  border-color: #4f46e5;
+  color: #312e81;
+}
+
+.real-seat-cell:hover {
+  transform: translateY(-1px);
+  border-color: var(--purple);
+}
+
+.real-seat-cell.selected {
+  background: var(--purple);
+  border-color: var(--purple-hover);
+  color: var(--on-purple);
+  box-shadow: 0 0 0 2px rgba(127, 62, 152, 0.22);
+}
+
+.cat-dot,
+.cat-swatch,
+.gap-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  border: 1px solid var(--border-strong);
+  vertical-align: middle;
+}
+
+.cat-dot.cat-regular,
+.cat-swatch.cat-regular,
+.cat-dot.cat-standard,
+.cat-swatch.cat-standard {
+  background: #f8fafc;
+  border-color: #94a3b8;
+}
+
+.cat-dot.cat-premium,
+.cat-swatch.cat-premium {
+  background: #f5f0f7;
+  border-color: #ad83bd;
+}
+
+.cat-dot.cat-semi-recliner,
+.cat-swatch.cat-semi-recliner {
+  background: #fef3c7;
+  border-color: #d97706;
+}
+
+.cat-dot.cat-recliner,
+.cat-swatch.cat-recliner {
+  background: #ffedd5;
+  border-color: #c2410c;
+}
+
+.cat-dot.cat-vip,
+.cat-swatch.cat-vip {
+  background: #fee2e2;
+  border-color: #dc2626;
+}
+
+.cat-dot.cat-lounger,
+.cat-swatch.cat-lounger {
+  background: #ccfbf1;
+  border-color: #0d9488;
+}
+
+.cat-dot.cat-royal,
+.cat-swatch.cat-royal {
+  background: #e0e7ff;
+  border-color: #4f46e5;
+}
+
+.gap-swatch {
+  background: transparent;
+  border: 1px dashed var(--border-strong);
+}
+
+.real-seat-legend {
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.hall-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hall-number-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--purple-tint);
+  border: 1px solid var(--purple-soft);
+  color: var(--purple);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.hall-meta-chips,
+.hall-modal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.hall-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.hall-meta-chip.format {
+  background: var(--night);
+  border-color: var(--night);
+  color: var(--night-ink);
+}
+
+.live-hall-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+
+.hall-seatmap-dialog {
+  width: min(940px, calc(100vw - 24px));
+  max-width: 940px;
+}
+
+.hall-seatmap-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hall-modal-selection-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.hall-modal-selection-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.booking-show-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.is-active-hall {
+  border-color: var(--purple);
+  color: var(--purple);
+  background: var(--purple-tint);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *:before,

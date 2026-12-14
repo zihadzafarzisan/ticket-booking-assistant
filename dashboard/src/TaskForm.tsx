@@ -1,20 +1,39 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { STAR_CINEPLEX_LOCATIONS } from "../../packages/core/src";
 import type {
   LiveMovie,
   LiveBranch,
   LiveShow,
   LiveInventory,
+  LiveHall,
 } from "../../bot/src/live-types";
 import { explainMovieAvailability } from "../../bot/src/availability";
 import { Icon } from "./icons";
 import BookingPreferences from "./BookingPreferences";
 import ExactSeatPicker from "./ExactSeatPicker";
+import { useLiveSeatMap } from "./useLiveSeatMap";
 import {
   parseLocalDateTimeInput,
   toLocalDateTimeInput,
   type ExtendedTaskInput,
 } from "./types";
+
+function shortHallBranch(branchName: string): string {
+  return branchName.replace(/^Star Cineplex\s*\(/, "").replace(/\)$/, "");
+}
+
+function sortHalls(halls: LiveHall[]): LiveHall[] {
+  return [...halls].sort((a, b) => {
+    const branchCmp = shortHallBranch(a.branchName).localeCompare(
+      shortHallBranch(b.branchName),
+    );
+    if (branchCmp !== 0) return branchCmp;
+    const numA = a.hallNumber ?? Number.MAX_SAFE_INTEGER;
+    const numB = b.hallNumber ?? Number.MAX_SAFE_INTEGER;
+    if (numA !== numB) return numA - numB;
+    return a.name.localeCompare(b.name);
+  });
+}
 
 export const today = () =>
   new Date(Date.now() + 6 * 3600_000).toISOString().slice(0, 10);
@@ -96,6 +115,111 @@ export default function TaskForm({
   );
   const [error, setError] = useState("");
   const minSchedule = toLocalDateTimeInput(new Date());
+
+  const availableHalls = useMemo(() => {
+    const all = inventory?.halls || [];
+    if (!all.length) return [];
+    const filtered = form.locationIds.length
+      ? all.filter((hall) => form.locationIds.includes(hall.locationId))
+      : all;
+    return sortHalls(filtered);
+  }, [inventory?.halls, form.locationIds]);
+
+  const [selectedHallKey, setSelectedHallKey] = useState<string>(() => {
+    const all = inventory?.halls || [];
+    if (pinnedShow) {
+      const byShow = all.find(
+        (h) => h.branchId === pinnedShow.venueId && h.id === pinnedShow.hall.id,
+      );
+      if (byShow) return byShow.key;
+    }
+    if (initial?.preferredHall) {
+      const target = initial.preferredHall.trim().toLowerCase();
+      const byLoc = initial.locationIds?.length
+        ? all.find(
+            (h) =>
+              initial.locationIds!.includes(h.locationId) &&
+              h.name.trim().toLowerCase() === target,
+          )
+        : undefined;
+      const fallback = all.find(
+        (h) => h.name.trim().toLowerCase() === target,
+      );
+      return (byLoc || fallback)?.key || "";
+    }
+    return "";
+  });
+
+  const selectedHall = useMemo(
+    () =>
+      form.source === "live"
+        ? availableHalls.find((h) => h.key === selectedHallKey)
+        : undefined,
+    [form.source, availableHalls, selectedHallKey],
+  );
+
+  const {
+    seatMap,
+    loading: seatMapLoading,
+    error: seatMapError,
+  } = useLiveSeatMap(
+    selectedHall
+      ? { seatMapId: selectedHall.seatMapId, hallId: selectedHall.id }
+      : undefined,
+  );
+
+  useEffect(() => {
+    if (selectedHallKey && !selectedHall && form.source === "live") {
+      setSelectedHallKey("");
+      setForm((prev) =>
+        prev.preferredHall ? { ...prev, preferredHall: undefined } : prev,
+      );
+    }
+  }, [selectedHallKey, selectedHall, form.source]);
+
+  const handleHallSelect = (nextKey: string) => {
+    setSelectedHallKey(nextKey);
+    const hall = availableHalls.find((h) => h.key === nextKey);
+    if (!hall) {
+      setForm((prev) => ({
+        ...prev,
+        preferredHall: undefined,
+        targetShowId: undefined,
+      }));
+      return;
+    }
+    const validRows = new Set(hall.rows || []);
+    setForm((prev) => {
+      const nextAllowedRows =
+        validRows.size > 0
+          ? prev.allowedRows.filter((row) => validRows.has(row))
+          : prev.allowedRows;
+      const nextTargetSeats =
+        validRows.size > 0 && prev.targetSeats?.length
+          ? prev.targetSeats.filter((seat) => {
+              const row = seat.match(/^([A-Z]+)/)?.[1];
+              return row ? validRows.has(row) : false;
+            })
+          : prev.targetSeats;
+      const nextLocationIds =
+        hall.locationId &&
+        (prev.locationIds.length === 0 ||
+          !prev.locationIds.includes(hall.locationId))
+          ? [hall.locationId]
+          : prev.locationIds;
+      return {
+        ...prev,
+        preferredHall: hall.name,
+        locationIds: nextLocationIds,
+        targetShowId: undefined,
+        allowedRows: nextAllowedRows,
+        targetSeats: nextTargetSeats,
+        ...(nextTargetSeats && nextTargetSeats.length === 0
+          ? { exactSeatsOnly: false }
+          : {}),
+      };
+    });
+  };
 
   const availability =
     form.source === "live" &&
@@ -466,10 +590,41 @@ export default function TaskForm({
                 : "All supported branches"}
             </small>
           </div>
+          {form.source === "live" && availableHalls.length > 0 && (
+            <label className="field">
+              Cinema hall &amp; real seat map{" "}
+              <span className="muted">(optional)</span>
+              <select
+                data-testid="hall-select"
+                aria-label="Cinema hall"
+                value={selectedHall?.key || ""}
+                onChange={(e) => handleHallSelect(e.target.value)}
+              >
+                <option value="">All halls (auto)</option>
+                {availableHalls.map((hall) => (
+                  <option key={hall.key} value={hall.key}>
+                    {hall.name} · {shortHallBranch(hall.branchName)}
+                    {hall.totalSeats > 0 ? ` · ${hall.totalSeats} seats` : ""}
+                    {hall.screenTypes.length
+                      ? ` · ${hall.screenTypes.map((s) => s.toUpperCase()).join("/")}`
+                      : ""}
+                  </option>
+                ))}
+              </select>
+              <small>
+                {selectedHall
+                  ? `Showing the real ${selectedHall.name} layout (${selectedHall.totalSeats} seats, rows ${selectedHall.rows[0] || "—"}–${selectedHall.rows[selectedHall.rows.length - 1] || "—"}).`
+                  : "Pick a specific hall number to load its real Star Cineplex seat map, aisle gaps, and section tiers."}
+              </small>
+            </label>
+          )}
           <BookingPreferences
             allowedRows={form.allowedRows}
             preferredTimes={form.preferredTimes}
             preferredCategory={form.preferredCategory}
+            availableRows={
+              selectedHall?.rows?.length ? selectedHall.rows : undefined
+            }
             onRowsChange={(rows) => update("allowedRows", rows)}
             onTimesChange={(times) => update("preferredTimes", times)}
             onCategoryChange={(category) =>
@@ -482,6 +637,9 @@ export default function TaskForm({
             refreshBrowserPage={Boolean(form.refreshBrowserPage)}
             showRefreshToggle={form.source === "live"}
             requiredSeats={form.requiredSeats}
+            seatMap={seatMap}
+            seatMapLoading={seatMapLoading}
+            seatMapError={seatMapError}
             onTargetSeatsChange={handleTargetSeatsChange}
             onExactSeatsOnlyChange={handleExactSeatsOnlyChange}
             onRefreshBrowserPageChange={(enabled) => {

@@ -174,10 +174,86 @@ export function inventoryFixture(
       }
       return structuredClone(shows);
     }
-    if (path.endsWith("/seat-maps/map-one"))
-      return { hallId: "hall-one", name: "Hall 1 Seat Map", sections: [] };
-    if (path.endsWith("/seat-maps/map-two"))
-      return { hallId: "hall-two", name: "VIP Hall Seat Map", sections: [] };
+    if (path.endsWith("/seat-maps/map-one")) {
+      const makeFixtureRow = (rowLabel: string, rowIndex: number) => ({
+        rowLabel,
+        rowIndex,
+        startColumn: 1,
+        seatCount: 10,
+        seats: [
+          { label: `${rowLabel}1`, column: 1, width: 1, wheelchair: false },
+          { label: `${rowLabel}2`, column: 2, width: 1, wheelchair: false },
+          { label: `${rowLabel}3`, column: 3, width: 1, wheelchair: false },
+          { label: `${rowLabel}4`, column: 4, width: 1, wheelchair: false },
+          // column 5 is an aisle gap
+          { label: `${rowLabel}5`, column: 6, width: 1, wheelchair: false },
+          { label: `${rowLabel}6`, column: 7, width: 1, wheelchair: false },
+          { label: `${rowLabel}7`, column: 8, width: 1, wheelchair: false },
+          { label: `${rowLabel}8`, column: 9, width: 1, wheelchair: false },
+          { label: `${rowLabel}9`, column: 10, width: 1, wheelchair: false },
+          { label: `${rowLabel}10`, column: 11, width: 1, wheelchair: false },
+        ],
+      });
+      return {
+        id: "map-one",
+        hallId: "hall-one",
+        name: "Hall 1 Seat Map",
+        orientation: { reverseRowOrder: true, reverseColumnOrder: false },
+        sections: [
+          {
+            name: "Regular",
+            category: "regular",
+            price: 45000,
+            rows: [makeFixtureRow("E", 1), makeFixtureRow("D", 2)],
+          },
+          {
+            name: "Semi Recliner",
+            category: "semi-recliner",
+            price: 60000,
+            rows: [makeFixtureRow("F", 0)],
+          },
+        ],
+      };
+    }
+    if (path.endsWith("/seat-maps/map-two")) {
+      const makeVipRow = (rowLabel: string, rowIndex: number) => ({
+        rowLabel,
+        rowIndex,
+        startColumn: 1,
+        seatCount: 10,
+        seats: [
+          { label: `${rowLabel}1`, column: 1, width: 1, wheelchair: false },
+          { label: `${rowLabel}2`, column: 2, width: 1, wheelchair: false },
+          { label: `${rowLabel}3`, column: 3, width: 1, wheelchair: false },
+          { label: `${rowLabel}4`, column: 4, width: 1, wheelchair: false },
+          // column 5 is an aisle gap
+          { label: `${rowLabel}5`, column: 6, width: 1, wheelchair: false },
+          { label: `${rowLabel}6`, column: 7, width: 1, wheelchair: false },
+          { label: `${rowLabel}7`, column: 8, width: 1, wheelchair: false },
+          { label: `${rowLabel}8`, column: 9, width: 1, wheelchair: false },
+          { label: `${rowLabel}9`, column: 10, width: 1, wheelchair: false },
+          { label: `${rowLabel}10`, column: 11, width: 1, wheelchair: false },
+        ],
+      });
+      return {
+        id: "map-two",
+        hallId: "hall-two",
+        name: "VIP Hall Seat Map",
+        orientation: { reverseRowOrder: true, reverseColumnOrder: true },
+        sections: [
+          {
+            name: "VIP",
+            category: "vip",
+            price: 90000,
+            rows: [
+              makeVipRow("F", 0),
+              makeVipRow("E", 1),
+              makeVipRow("D", 2),
+            ],
+          },
+        ],
+      };
+    }
     throw new Error(`Unexpected fixture URL: ${url}`);
   };
   return {

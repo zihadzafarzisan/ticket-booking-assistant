@@ -1,5 +1,9 @@
-import { useEffect, useRef, useState } from "react";
-import type { LiveInventory, LiveMovie } from "../../bot/src/live-types";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  LiveHall,
+  LiveInventory,
+  LiveMovie,
+} from "../../bot/src/live-types";
 import {
   movieDateAvailability,
   availabilityLabels,
@@ -9,11 +13,29 @@ import { today } from "./TaskForm";
 import { getTimeSlot, type TimeSlot } from "../../packages/core/src";
 import BookingPreferences from "./BookingPreferences";
 import ExactSeatPicker from "./ExactSeatPicker";
+import { useLiveSeatMap } from "./useLiveSeatMap";
 import {
   parseLocalDateTimeInput,
   toLocalDateTimeInput,
   type ExtendedTaskInput,
 } from "./types";
+
+function shortHallBranch(branchName: string): string {
+  return branchName.replace(/^Star Cineplex\s*\(/, "").replace(/\)$/, "");
+}
+
+function sortHalls(halls: LiveHall[]): LiveHall[] {
+  return [...halls].sort((a, b) => {
+    const branchCmp = shortHallBranch(a.branchName).localeCompare(
+      shortHallBranch(b.branchName),
+    );
+    if (branchCmp !== 0) return branchCmp;
+    const numA = a.hallNumber ?? Number.MAX_SAFE_INTEGER;
+    const numB = b.hallNumber ?? Number.MAX_SAFE_INTEGER;
+    if (numA !== numB) return numA - numB;
+    return a.name.localeCompare(b.name);
+  });
+}
 
 export interface MovieBookingChoice {
   movie: LiveMovie;
@@ -63,9 +85,61 @@ export default function MovieBooking({
   const [schedule, setSchedule] = useState("");
   const [preferredCategory, setPreferredCategory] =
     useState<ExtendedTaskInput["preferredCategory"]>("any");
+  const [selectedHallKey, setSelectedHallKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const minSchedule = toLocalDateTimeInput(new Date());
+
+  const availableHalls = useMemo(() => {
+    const all = inventory.halls || [];
+    if (!all.length) return [];
+    const filtered = locations.length
+      ? all.filter((hall) => locations.includes(hall.locationId))
+      : all;
+    return sortHalls(filtered);
+  }, [inventory.halls, locations]);
+
+  const selectedHall = useMemo(
+    () => availableHalls.find((h) => h.key === selectedHallKey),
+    [availableHalls, selectedHallKey],
+  );
+
+  const {
+    seatMap,
+    loading: seatMapLoading,
+    error: seatMapError,
+  } = useLiveSeatMap(
+    selectedHall
+      ? { seatMapId: selectedHall.seatMapId, hallId: selectedHall.id }
+      : undefined,
+  );
+
+  useEffect(() => {
+    if (selectedHallKey && !selectedHall) {
+      setSelectedHallKey("");
+    }
+  }, [selectedHallKey, selectedHall]);
+
+  const handleHallSelect = (nextKey: string) => {
+    setSelectedHallKey(nextKey);
+    const hall = availableHalls.find((h) => h.key === nextKey);
+    if (!hall) return;
+    if (hall.locationId && (!locations.length || !locations.includes(hall.locationId))) {
+      setLocations([hall.locationId]);
+    }
+    if (hall.rows?.length) {
+      const validRows = new Set(hall.rows);
+      setAllowedRows((prev) => prev.filter((row) => validRows.has(row)));
+      setTargetSeats((prev) => {
+        const filtered = prev.filter((seat) => {
+          const row = seat.match(/^([A-Z]+)/)?.[1];
+          return row ? validRows.has(row) : false;
+        });
+        if (filtered.length === 0) setExactSeatsOnly(false);
+        return filtered;
+      });
+    }
+  };
 
   useEffect(() => {
     const el = dialog.current;
@@ -244,6 +318,7 @@ export default function MovieBooking({
         targetSeats: finalTargetSeats,
         exactSeatsOnly: finalExactSeatsOnly,
         refreshBrowserPage: mode === "monitor" ? refreshBrowserPage : false,
+        ...(selectedHall ? { preferredHall: selectedHall.name } : {}),
       });
     } catch (err) {
       setError((err as Error).message);
@@ -409,10 +484,41 @@ export default function MovieBooking({
                 : `${locations.length} selected location${locations.length === 1 ? "" : "s"}`}
             </small>
           </section>
+          {availableHalls.length > 0 && (
+            <label className="field">
+              Cinema hall &amp; real seat map{" "}
+              <span className="muted">(optional)</span>
+              <select
+                data-testid="hall-select"
+                aria-label="Cinema hall"
+                value={selectedHall?.key || ""}
+                onChange={(event) => handleHallSelect(event.target.value)}
+              >
+                <option value="">All halls (auto)</option>
+                {availableHalls.map((hall) => (
+                  <option key={hall.key} value={hall.key}>
+                    {hall.name} · {shortHallBranch(hall.branchName)}
+                    {hall.totalSeats > 0 ? ` · ${hall.totalSeats} seats` : ""}
+                    {hall.screenTypes.length
+                      ? ` · ${hall.screenTypes.map((s) => s.toUpperCase()).join("/")}`
+                      : ""}
+                  </option>
+                ))}
+              </select>
+              <small>
+                {selectedHall
+                  ? `Showing the real ${selectedHall.name} layout (${selectedHall.totalSeats} seats, rows ${selectedHall.rows[0] || "—"}–${selectedHall.rows[selectedHall.rows.length - 1] || "—"}).`
+                  : "Pick a hall number (or click Seat map on a show below) to inspect its real Star Cineplex seat map."}
+              </small>
+            </label>
+          )}
           <BookingPreferences
             allowedRows={allowedRows}
             preferredTimes={preferredTimes}
             preferredCategory={preferredCategory}
+            availableRows={
+              selectedHall?.rows?.length ? selectedHall.rows : undefined
+            }
             onRowsChange={setAllowedRows}
             onTimesChange={setPreferredTimes}
             onCategoryChange={setPreferredCategory}
@@ -423,6 +529,9 @@ export default function MovieBooking({
             refreshBrowserPage={refreshBrowserPage}
             showRefreshToggle
             requiredSeats={count}
+            seatMap={seatMap}
+            seatMapLoading={seatMapLoading}
+            seatMapError={seatMapError}
             onTargetSeatsChange={handleTargetSeatsChange}
             onExactSeatsOnlyChange={handleExactSeatsOnlyChange}
             onRefreshBrowserPageChange={setRefreshBrowserPage}
@@ -533,10 +642,31 @@ export default function MovieBooking({
                       · {show.hall.name}
                     </small>
                   </span>
-                  <span className={`sale-status sale-${show.ticketStatus}`}>
-                    {show.ticketStatus === "open"
-                      ? `${show.availableSeats} seats reported`
-                      : show.ticketStatus.replaceAll("_", " ")}
+                  <span className="booking-show-row-right">
+                    <span className={`sale-status sale-${show.ticketStatus}`}>
+                      {show.ticketStatus === "open"
+                        ? `${show.availableSeats} seats reported`
+                        : show.ticketStatus.replaceAll("_", " ")}
+                    </span>
+                    {(() => {
+                      const matchedHall = inventory.halls.find(
+                        (h) =>
+                          h.branchId === show.venueId && h.id === show.hall.id,
+                      );
+                      if (!matchedHall) return null;
+                      const isCurrent = selectedHall?.key === matchedHall.key;
+                      return (
+                        <button
+                          type="button"
+                          className={`button secondary compact ${isCurrent ? "is-active-hall" : ""}`}
+                          data-testid={`booking-show-seatmap-${show.id}`}
+                          onClick={() => handleHallSelect(matchedHall.key)}
+                        >
+                          <Icon name="grid" size={12} />
+                          {isCurrent ? "Map loaded" : "Seat map"}
+                        </button>
+                      );
+                    })()}
                   </span>
                 </div>
               ))}

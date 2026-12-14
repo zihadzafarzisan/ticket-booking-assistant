@@ -19,7 +19,9 @@ export type SeatCategory =
   | "wheelchair"
   | "regular"
   | "lounger"
-  | "semi-recliner";
+  | "semi-recliner"
+  | "recliner"
+  | "royal";
 
 export interface Seat {
   id: string;

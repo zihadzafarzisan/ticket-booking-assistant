@@ -1,13 +1,15 @@
 import { useMemo, useState } from "react";
 import type {
+  LiveHall,
   LiveInventory,
   LiveMovie,
   LiveShow,
   TicketStatus,
 } from "../../bot/src/live-types";
-import type { ExtendedTaskInput } from "./types";
+import { formatSeatCategory, type ExtendedTaskInput } from "./types";
 import { getTimeSlot } from "../../packages/core/src";
 import { Icon } from "./icons";
+import HallSeatMapModal from "./HallSeatMapModal";
 import type { MovieBookingChoice } from "./MovieBooking";
 import { movieCatalogState } from "../../bot/src/availability";
 
@@ -67,6 +69,10 @@ export default function LiveCineplex({
   );
   const [onlyOpen, setOnlyOpen] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [inspectingHall, setInspectingHall] = useState<{
+    hall: LiveHall;
+    show?: LiveShow;
+  } | null>(null);
   const fresh = connected && inventory?.status === "live";
   const shows = inventory?.shows || [];
   const today = new Date(Date.now() + 6 * 3600_000).toISOString().slice(0, 10);
@@ -119,6 +125,14 @@ export default function LiveCineplex({
           0,
         ),
       };
+    })
+    .sort((a, b) => {
+      const branchCmp = a.branchName.localeCompare(b.branchName);
+      if (branchCmp !== 0) return branchCmp;
+      const numA = a.hallNumber ?? Number.MAX_SAFE_INTEGER;
+      const numB = b.hallNumber ?? Number.MAX_SAFE_INTEGER;
+      if (numA !== numB) return numA - numB;
+      return a.name.localeCompare(b.name);
     });
   const seed = (movie: LiveMovie, show?: LiveShow, exact = false) => {
     const matching =
@@ -661,6 +675,26 @@ export default function LiveCineplex({
                       <i />
                       {labels[show.ticketStatus]}
                     </span>
+                    {(() => {
+                      const matchedHall = inventory?.halls.find(
+                        (h) =>
+                          h.branchId === show.venueId && h.id === show.hall.id,
+                      );
+                      if (!matchedHall?.seatMapId) return null;
+                      return (
+                        <button
+                          type="button"
+                          className="button secondary compact"
+                          data-testid={`view-show-seatmap-${show.id}`}
+                          onClick={() =>
+                            setInspectingHall({ hall: matchedHall, show })
+                          }
+                        >
+                          <Icon name="grid" size={13} />
+                          Seat map
+                        </button>
+                      );
+                    })()}
                     {show.ticketStatus === "open" ? (
                       <button
                         className="button secondary compact"
@@ -725,15 +759,49 @@ export default function LiveCineplex({
                     <span className="hall-icon">
                       <Icon name="grid" size={22} />
                     </span>
-                    <span
-                      className={`sale-status ${hall.openShows ? "sale-open" : "sale-closed"}`}
-                    >
-                      <i />
-                      {hall.openShows ? "Tickets open" : "No online sales open"}
+                    <span className="hall-card-badges">
+                      {hall.hallNumber !== undefined && (
+                        <span
+                          className="hall-number-pill"
+                          data-testid={`hall-number-badge-${hall.id}`}
+                        >
+                          Hall #{hall.hallNumber}
+                        </span>
+                      )}
+                      <span
+                        className={`sale-status ${hall.openShows ? "sale-open" : "sale-closed"}`}
+                      >
+                        <i />
+                        {hall.openShows ? "Tickets open" : "No online sales open"}
+                      </span>
                     </span>
                   </div>
                   <h2>{hall.name}</h2>
                   <p>{hall.branchName}</p>
+                  {(hall.totalSeats > 0 ||
+                    hall.categories.length > 0 ||
+                    hall.screenTypes.length > 0) && (
+                    <div className="hall-meta-chips">
+                      {hall.totalSeats > 0 && (
+                        <span className="hall-meta-chip">
+                          {hall.totalSeats} seats
+                          {hall.rows.length > 0
+                            ? ` · ${hall.rows[0]}–${hall.rows[hall.rows.length - 1]}`
+                            : ""}
+                        </span>
+                      )}
+                      {hall.categories.map((cat) => (
+                        <span key={cat} className="hall-meta-chip">
+                          {formatSeatCategory(cat)}
+                        </span>
+                      ))}
+                      {hall.screenTypes.map((fmt) => (
+                        <span key={fmt} className="hall-meta-chip format">
+                          {fmt.toUpperCase()}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   {!hall.nameResolved && (
                     <small>
                       Public hall name unavailable; identifier shown.
@@ -753,17 +821,29 @@ export default function LiveCineplex({
                       <dd>{hall.reportedAvailableSeats.toLocaleString()}</dd>
                     </div>
                   </dl>
-                  <button
-                    className="text-button"
-                    onClick={() => {
-                      setBranch(hall.branchId);
-                      setOnlyOpen(false);
-                      setTab("shows");
-                    }}
-                  >
-                    View branch shows
-                    <Icon name="arrow" size={14} />
-                  </button>
+                  <div className="live-hall-actions">
+                    <button
+                      type="button"
+                      className="button primary compact"
+                      data-testid={`view-hall-seatmap-${hall.id}`}
+                      onClick={() => setInspectingHall({ hall })}
+                    >
+                      <Icon name="grid" size={14} />
+                      View seat map
+                    </button>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => {
+                        setBranch(hall.branchId);
+                        setOnlyOpen(false);
+                        setTab("shows");
+                      }}
+                    >
+                      View branch shows
+                      <Icon name="arrow" size={14} />
+                    </button>
+                  </div>
                 </article>
               ))}
             </div>
@@ -794,6 +874,17 @@ export default function LiveCineplex({
             <p key={warning}>{warning}</p>
           ))}
         </details>
+      )}
+      {inspectingHall && (
+        <HallSeatMapModal
+          hall={inspectingHall.hall}
+          show={inspectingHall.show}
+          onClose={() => setInspectingHall(null)}
+          onUseInMission={(seed) => {
+            setInspectingHall(null);
+            onCreate(seed);
+          }}
+        />
       )}
     </div>
   );

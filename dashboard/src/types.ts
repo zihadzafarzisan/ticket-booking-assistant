@@ -11,6 +11,14 @@ import type {
   TaskInput,
   TaskRecord,
 } from "../../bot/src/contracts";
+import type {
+  LiveBranch,
+  LiveHall,
+  LiveSeatMapCell,
+  LiveSeatMapLayout,
+  LiveSeatMapRow,
+  LiveSeatMapSection,
+} from "../../bot/src/live-types";
 
 export type {
   BotTask,
@@ -19,6 +27,12 @@ export type {
   DemoSandboxState,
   Handoff,
   HandoffReason,
+  LiveBranch,
+  LiveHall,
+  LiveSeatMapCell,
+  LiveSeatMapLayout,
+  LiveSeatMapRow,
+  LiveSeatMapSection,
   PageRefreshResult,
   PageRefreshState,
   Snapshot,
@@ -65,12 +79,36 @@ export const SEAT_CATEGORY_OPTIONS: ReadonlyArray<{
   { value: "regular", label: "Regular (Standard)" },
   { value: "premium", label: "Premium" },
   { value: "vip", label: "VIP" },
+  { value: "royal", label: "Royal" },
   { value: "semi-recliner", label: "Semi-Recliner" },
+  { value: "recliner", label: "Recliner" },
   { value: "lounger", label: "Lounger" },
   { value: "couple", label: "Couple" },
   { value: "wheelchair", label: "Wheelchair" },
   { value: "standard", label: "Standard" },
 ];
+
+export const SEAT_CATEGORY_LABELS: Record<string, string> = {
+  regular: "Regular",
+  standard: "Standard",
+  premium: "Premium",
+  "semi-recliner": "Semi-Recliner",
+  recliner: "Recliner",
+  lounger: "Lounger",
+  vip: "VIP",
+  royal: "Royal",
+  couple: "Couple",
+  wheelchair: "Wheelchair",
+};
+
+export function formatSeatCategory(category?: string): string {
+  if (!category) return "Standard";
+  const key = category.trim().toLowerCase();
+  return (
+    SEAT_CATEGORY_LABELS[key] ||
+    key.replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())
+  );
+}
 
 export function normalizeSeatLabel(raw: string): string | null {
   if (typeof raw !== "string") return null;

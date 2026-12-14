@@ -1,4 +1,4 @@
-import type { Movie, Showtime } from "../../packages/core/src";
+import type { Movie, ScreenType, Showtime } from "../../packages/core/src";
 
 export type TicketStatus =
   | "open"
@@ -33,13 +33,67 @@ export interface LiveShow extends Showtime {
   branchActive: boolean;
   ticketStatus: TicketStatus;
 }
+export interface LiveSeatMapCell {
+  type: "seat" | "gap";
+  column: number;
+  label?: string;
+  normalizedLabel?: string;
+  row?: string;
+  number?: number;
+  category?: string;
+  price?: number;
+  wheelchair?: boolean;
+}
+export interface LiveSeatMapRow {
+  label: string;
+  rowIndex: number;
+  sectionName: string;
+  category?: string;
+  price?: number;
+  seatCount: number;
+  cells: LiveSeatMapCell[];
+}
+export interface LiveSeatMapSection {
+  name: string;
+  category?: string;
+  price?: number;
+  rows: LiveSeatMapRow[];
+}
+export interface LiveSeatMapLayout {
+  seatMapId: string;
+  hallId?: string;
+  hallName: string;
+  hallNumber?: number;
+  branchName?: string;
+  venueId?: string;
+  locationId?: string;
+  totalSeats: number;
+  rowCount: number;
+  columnCount: number;
+  rows: string[];
+  categories: string[];
+  orientation: {
+    reverseRowOrder: boolean;
+    reverseColumnOrder: boolean;
+  };
+  sections: LiveSeatMapSection[];
+  fetchedAt: string;
+}
 export interface LiveHall {
   key: string;
   id: string;
   name: string;
+  hallNumber?: number;
   nameResolved: boolean;
   branchId: string;
+  locationId: string;
   branchName: string;
+  seatMapId?: string;
+  totalSeats: number;
+  rowCount: number;
+  rows: string[];
+  categories: string[];
+  screenTypes: ScreenType[];
   scheduledShows: number;
   openShows: number;
   reportedAvailableSeats: number;

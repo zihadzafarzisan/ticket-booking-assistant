@@ -91,14 +91,17 @@ export class StarCineplexAdapter extends CinemaAdapter {
   private cachedMovies: Movie[] | null = null;
   private cachedVenues: Map<string, Cinema> = new Map();
   private lastVenuesFetchTime = 0;
-  private cachedSeatMaps: Map<string, { data: ApiSeatMap; expiresAt: number }> =
-    new Map();
+  private cachedSeatMaps: Map<
+    string,
+    { data: ApiSeatMap | null; expiresAt: number }
+  > = new Map();
   private pendingSeatMapFetches: Map<string, Promise<ApiSeatMap | null>> =
     new Map();
   private lastFetchTime = 0;
   private readonly CACHE_TTL_MS = 60_000; // 1 minute
   private readonly VENUES_TTL_MS = 5 * 60_000; // 5 minutes
   private readonly SEAT_MAP_TTL_MS = 10 * 60_000; // 10 minutes
+  private readonly SEAT_MAP_ERROR_TTL_MS = 60_000; // 1 minute negative cache
   private readonly MAX_CACHED_SEAT_MAPS = 64;
 
   /**
@@ -352,11 +355,11 @@ export class StarCineplexAdapter extends CinemaAdapter {
     try {
       const now = Date.now();
       const cachedEntry = this.cachedSeatMaps.get(showtime.seatMapId);
-      let rawMap =
-        cachedEntry && cachedEntry.expiresAt > now
-          ? cachedEntry.data
-          : undefined;
-      if (!rawMap) {
+      const hasValidCache = Boolean(cachedEntry && cachedEntry.expiresAt > now);
+      let rawMap: ApiSeatMap | undefined = hasValidCache
+        ? cachedEntry?.data || undefined
+        : undefined;
+      if (!hasValidCache) {
         if (cachedEntry) this.cachedSeatMaps.delete(showtime.seatMapId);
         let fetchPromise = this.pendingSeatMapFetches.get(showtime.seatMapId);
         if (!fetchPromise) {
@@ -383,11 +386,21 @@ export class StarCineplexAdapter extends CinemaAdapter {
                 });
                 return data;
               }
+              this.cachedSeatMaps.set(mapId, {
+                data: null,
+                expiresAt: Date.now() + this.SEAT_MAP_ERROR_TTL_MS,
+              });
             } catch (err) {
-              console.warn(
-                `[StarCineplexAdapter] Seat map fetch error for ${mapId}:`,
-                err,
-              );
+              this.cachedSeatMaps.set(mapId, {
+                data: null,
+                expiresAt: Date.now() + this.SEAT_MAP_ERROR_TTL_MS,
+              });
+              if (!signal?.aborted) {
+                const msg = err instanceof Error ? err.message : String(err);
+                console.warn(
+                  `[StarCineplexAdapter] Seat map fetch error for ${mapId}: ${msg}`,
+                );
+              }
             } finally {
               clearTimeout(timeoutId);
               this.pendingSeatMapFetches.delete(mapId);
@@ -559,7 +572,7 @@ export class StarCineplexAdapter extends CinemaAdapter {
   /**
    * Fallback seat map if hall layout endpoint fails
    */
-  private generateFallbackSeatMap(showtime: Showtime): SeatMap {
+  protected generateFallbackSeatMap(showtime: Showtime): SeatMap {
     const rows = [
       "A",
       "B",

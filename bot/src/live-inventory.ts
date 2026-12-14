@@ -1,4 +1,7 @@
-import { STAR_CINEPLEX_LOCATIONS } from "../../packages/core/src";
+import {
+  STAR_CINEPLEX_LOCATIONS,
+  normalizeSeatLabel,
+} from "../../packages/core/src";
 import { movieCatalogState } from "./availability";
 import type { ScreenType } from "../../packages/core/src";
 import type {
@@ -7,6 +10,10 @@ import type {
   LiveHall,
   LiveInventory,
   LiveMovie,
+  LiveSeatMapCell,
+  LiveSeatMapLayout,
+  LiveSeatMapRow,
+  LiveSeatMapSection,
   LiveShow,
   TicketStatus,
 } from "./live-types";
@@ -188,6 +195,226 @@ async function publicFetch(url: string, signal: AbortSignal) {
   throw lastError;
 }
 
+export const SEAT_MAP_ID_PATTERN = /^[a-zA-Z0-9_-]{1,120}$/;
+
+export function parseHallNumber(hallName: string): number | undefined {
+  const match = hallName.match(/\bHall\s+(\d+)\b/i);
+  return match ? Number(match[1]) : undefined;
+}
+
+export function normalizeSeatMapLayout(
+  seatMapId: string,
+  rawPayload: unknown,
+  meta: {
+    hallId?: string;
+    hallName?: string;
+    branchName?: string;
+    venueId?: string;
+    locationId?: string;
+    fetchedAt?: string;
+  } = {},
+): LiveSeatMapLayout {
+  const raw = object(rawPayload);
+  const orientationRaw = object(raw.orientation);
+  const reverseRowOrder = orientationRaw.reverseRowOrder === true;
+  const reverseColumnOrder = orientationRaw.reverseColumnOrder === true;
+
+  const rawName = text(raw.name)
+    .replace(/\s+seat\s*map\s*$/i, "")
+    .trim();
+  const hallId = text(raw.hallId) || meta.hallId || undefined;
+  const hallName =
+    rawName || meta.hallName || `Hall ${(hallId || seatMapId).slice(0, 8)}`;
+  const hallNumber = parseHallNumber(hallName);
+
+  interface RawSeatEntry {
+    column: number;
+    label: string;
+    normalizedLabel: string;
+    row: string;
+    number: number;
+    category?: string;
+    price?: number;
+    wheelchair: boolean;
+  }
+  interface FlattenedRow {
+    label: string;
+    rowIndex: number;
+    originalOrder: number;
+    sectionName: string;
+    category?: string;
+    price?: number;
+    seats: RawSeatEntry[];
+  }
+
+  const flattenedRows: FlattenedRow[] = [];
+  const categorySet = new Set<string>();
+  let minCol = Number.POSITIVE_INFINITY;
+  let maxCol = Number.NEGATIVE_INFINITY;
+  let fallbackOrder = 0;
+
+  const rawSections = Array.isArray(raw.sections) ? raw.sections : [];
+  for (const secItem of rawSections) {
+    const sec = object(secItem);
+    const sectionCategory = text(sec.category).trim().toLowerCase() || undefined;
+    const sectionName = text(sec.name).trim() || sectionCategory || "Main";
+    const sectionPricePaisa = number(sec.price);
+    const sectionPrice =
+      sectionPricePaisa !== undefined ? sectionPricePaisa / 100 : undefined;
+    if (sectionCategory) categorySet.add(sectionCategory);
+
+    const rawRows = Array.isArray(sec.rows) ? sec.rows : [];
+    for (const rowItem of rawRows) {
+      const r = object(rowItem);
+      const rowLabel = text(r.rowLabel).trim();
+      const rowIndex =
+        typeof r.rowIndex === "number" && Number.isFinite(r.rowIndex)
+          ? r.rowIndex
+          : fallbackOrder;
+      const originalOrder = fallbackOrder++;
+      const rawSeats = Array.isArray(r.seats) ? r.seats : [];
+      const parsedSeats: RawSeatEntry[] = [];
+
+      for (let i = 0; i < rawSeats.length; i++) {
+        const s = object(rawSeats[i]);
+        const rawLabel = text(s.label).trim();
+        const col = number(s.column) ?? i + 1;
+        const numMatch = rawLabel.match(/\d+/);
+        const seatNumber = numMatch ? Number(numMatch[0]) : col;
+        const fallbackLabel =
+          rowLabel && seatNumber > 0 ? `${rowLabel}${seatNumber}` : rawLabel;
+        const label = rawLabel || fallbackLabel;
+        const normalizedLabel =
+          normalizeSeatLabel(label) ||
+          normalizeSeatLabel(`${rowLabel}${seatNumber}`) ||
+          label.toUpperCase();
+        const seatCategory =
+          text(s.category).trim().toLowerCase() || sectionCategory;
+        if (seatCategory) categorySet.add(seatCategory);
+        if (col < minCol) minCol = col;
+        if (col > maxCol) maxCol = col;
+        parsedSeats.push({
+          column: col,
+          label,
+          normalizedLabel,
+          row: rowLabel || normalizedLabel.replace(/\d+$/, ""),
+          number: seatNumber,
+          category: seatCategory,
+          price: sectionPrice,
+          wheelchair: s.wheelchair === true,
+        });
+      }
+
+      if (rowLabel || parsedSeats.length > 0) {
+        flattenedRows.push({
+          label: rowLabel || parsedSeats[0]?.row || "",
+          rowIndex,
+          originalOrder,
+          sectionName,
+          category: sectionCategory,
+          price: sectionPrice,
+          seats: parsedSeats,
+        });
+      }
+    }
+  }
+
+  flattenedRows.sort(
+    (a, b) => a.rowIndex - b.rowIndex || a.originalOrder - b.originalOrder,
+  );
+  if (reverseRowOrder) {
+    flattenedRows.reverse();
+  }
+
+  const hasColumns =
+    Number.isFinite(minCol) && Number.isFinite(maxCol) && minCol <= maxCol;
+  const columnCount = hasColumns ? maxCol - minCol + 1 : 0;
+
+  const sections: LiveSeatMapSection[] = [];
+  let totalSeats = 0;
+
+  for (const row of flattenedRows) {
+    const byCol = new Map<number, RawSeatEntry>();
+    for (const seat of row.seats) {
+      byCol.set(seat.column, seat);
+    }
+    const cells: LiveSeatMapCell[] = [];
+    if (hasColumns) {
+      for (let col = minCol; col <= maxCol; col++) {
+        const seat = byCol.get(col);
+        if (seat) {
+          cells.push({
+            type: "seat",
+            column: col,
+            label: seat.label,
+            normalizedLabel: seat.normalizedLabel,
+            row: seat.row,
+            number: seat.number,
+            ...(seat.category ? { category: seat.category } : {}),
+            ...(seat.price !== undefined ? { price: seat.price } : {}),
+            ...(seat.wheelchair ? { wheelchair: true } : {}),
+          });
+        } else {
+          cells.push({ type: "gap", column: col });
+        }
+      }
+    }
+    if (reverseColumnOrder) {
+      cells.reverse();
+    }
+    totalSeats += row.seats.length;
+
+    const normalizedRow: LiveSeatMapRow = {
+      label: row.label,
+      rowIndex: row.rowIndex,
+      sectionName: row.sectionName,
+      ...(row.category ? { category: row.category } : {}),
+      ...(row.price !== undefined ? { price: row.price } : {}),
+      seatCount: row.seats.length,
+      cells,
+    };
+
+    const prevSection = sections.at(-1);
+    if (
+      prevSection &&
+      prevSection.name === row.sectionName &&
+      prevSection.category === row.category
+    ) {
+      prevSection.rows.push(normalizedRow);
+    } else {
+      sections.push({
+        name: row.sectionName,
+        ...(row.category ? { category: row.category } : {}),
+        ...(row.price !== undefined ? { price: row.price } : {}),
+        rows: [normalizedRow],
+      });
+    }
+  }
+
+  return {
+    seatMapId,
+    ...(hallId ? { hallId } : {}),
+    hallName,
+    ...(hallNumber !== undefined ? { hallNumber } : {}),
+    ...(meta.branchName ? { branchName: meta.branchName } : {}),
+    ...(meta.venueId ? { venueId: meta.venueId } : {}),
+    ...(meta.locationId ? { locationId: meta.locationId } : {}),
+    totalSeats,
+    rowCount: flattenedRows.length,
+    columnCount,
+    rows: flattenedRows.map((r) => r.label).filter(Boolean),
+    categories: [...categorySet],
+    orientation: {
+      reverseRowOrder,
+      reverseColumnOrder,
+    },
+    sections,
+    fetchedAt: meta.fetchedAt || new Date().toISOString(),
+  };
+}
+
+export class SeatMapNotFoundError extends Error {}
+
 export class LiveInventoryService {
   private data?: LiveInventory;
   private lastAttemptAt?: string;
@@ -197,6 +424,13 @@ export class LiveInventoryService {
   private timer?: ReturnType<typeof setInterval>;
   private listeners = new Set<() => void>();
   private hallNames = new Map<string, { name: string; expires: number }>();
+  private seatMapLayouts = new Map<
+    string,
+    { layout: LiveSeatMapLayout; expires: number }
+  >();
+  private pendingSeatMaps = new Map<string, Promise<LiveSeatMapLayout>>();
+  private readonly MAX_CACHED_LAYOUTS = 64;
+  private readonly LAYOUT_TTL_MS = 30 * 60_000;
   private stopped = false;
   private now: () => number;
   readonly intervalSeconds: number;
@@ -277,7 +511,12 @@ export class LiveInventoryService {
       ...show,
       ticketStatus: ticketStatus(show, now),
     }));
-    base.halls = aggregateHalls(base.shows, now);
+    base.halls = aggregateHalls(
+      base.shows,
+      now,
+      base.branches,
+      this.seatMapLayouts,
+    );
     base.counts = {
       nowShowingMovies: base.movies.filter(
         (movie) =>
@@ -329,6 +568,139 @@ export class LiveInventoryService {
     signal.throwIfAborted();
     return this.snapshot();
   }
+  private cacheSeatMapLayout(mapId: string, layout: LiveSeatMapLayout, now: number) {
+    if (
+      !this.seatMapLayouts.has(mapId) &&
+      this.seatMapLayouts.size >= this.MAX_CACHED_LAYOUTS
+    ) {
+      const oldest = this.seatMapLayouts.keys().next().value;
+      if (oldest) this.seatMapLayouts.delete(oldest);
+    }
+    this.seatMapLayouts.set(mapId, {
+      layout,
+      expires: now + this.LAYOUT_TTL_MS,
+    });
+  }
+
+  private resolveSeatMapMeta(seatMapId: string) {
+    const snap = this.data;
+    const matchedShow = snap?.shows.find((s) => s.seatMapId === seatMapId);
+    const matchedBranch = matchedShow?.venueId
+      ? snap?.branches.find((b) => b.id === matchedShow.venueId)
+      : undefined;
+    return {
+      hallId: matchedShow?.hall.id,
+      hallName: matchedShow?.hall.name,
+      branchName: matchedShow?.cinema.name,
+      venueId: matchedShow?.venueId,
+      locationId: matchedBranch?.locationId,
+    };
+  }
+
+  resolveSeatMapId(query: {
+    seatMapId?: string;
+    hallId?: string;
+    showId?: string;
+  }): string | undefined {
+    if (query.seatMapId) return query.seatMapId;
+    const snap = this.data;
+    if (!snap) return undefined;
+    if (query.showId) {
+      return snap.shows.find((s) => s.id === query.showId)?.seatMapId;
+    }
+    if (query.hallId) {
+      const fromShow = snap.shows.find((s) => s.hall.id === query.hallId)?.seatMapId;
+      if (fromShow) return fromShow;
+      for (const entry of this.seatMapLayouts.values()) {
+        if (entry.layout.hallId === query.hallId) return entry.layout.seatMapId;
+      }
+    }
+    return undefined;
+  }
+
+  async getSeatMap(
+    seatMapId: string,
+    signal?: AbortSignal,
+  ): Promise<LiveSeatMapLayout> {
+    const cleanId = seatMapId.trim();
+    if (!SEAT_MAP_ID_PATTERN.test(cleanId)) {
+      throw new Error("Invalid seat map ID.");
+    }
+    signal?.throwIfAborted();
+    const now = this.now();
+    const meta = this.resolveSeatMapMeta(cleanId);
+    const cached = this.seatMapLayouts.get(cleanId);
+    if (cached && cached.expires > now) {
+      return structuredClone({
+        ...cached.layout,
+        ...(meta.branchName ? { branchName: meta.branchName } : {}),
+        ...(meta.venueId ? { venueId: meta.venueId } : {}),
+        ...(meta.locationId ? { locationId: meta.locationId } : {}),
+      });
+    }
+    let pending = this.pendingSeatMaps.get(cleanId);
+    if (!pending) {
+      pending = (async () => {
+        const reqSignal = AbortSignal.timeout(6_000);
+        try {
+          const payload = await this.fetcher(
+            `https://api.kichole.com/inventory/api/seat-maps/${encodeURIComponent(cleanId)}`,
+            reqSignal,
+          );
+          const raw = object(payload);
+          if (!text(raw.name) && !Array.isArray(raw.sections)) {
+            throw new SeatMapNotFoundError("Seat map not found.");
+          }
+          const layout = normalizeSeatMapLayout(cleanId, payload, {
+            ...this.resolveSeatMapMeta(cleanId),
+            fetchedAt: new Date(this.now()).toISOString(),
+          });
+          this.cacheSeatMapLayout(cleanId, layout, this.now());
+          return layout;
+        } catch (error) {
+          const msg = (error as Error).message || "";
+          if (
+            error instanceof SeatMapNotFoundError ||
+            /HTTP 404/i.test(msg) ||
+            /Unexpected fixture URL/i.test(msg)
+          ) {
+            throw new SeatMapNotFoundError("Seat map not found.");
+          }
+          throw error;
+        } finally {
+          this.pendingSeatMaps.delete(cleanId);
+        }
+      })();
+      this.pendingSeatMaps.set(cleanId, pending);
+    }
+    const layout = await (signal
+      ? new Promise<LiveSeatMapLayout>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          const onAbort = () => reject(signal.reason);
+          signal.addEventListener("abort", onAbort, { once: true });
+          pending!.then(
+            (val) => {
+              signal.removeEventListener("abort", onAbort);
+              resolve(val);
+            },
+            (err) => {
+              signal.removeEventListener("abort", onAbort);
+              reject(err);
+            },
+          );
+        })
+      : pending);
+    return structuredClone({
+      ...layout,
+      ...(meta.branchName ? { branchName: meta.branchName } : {}),
+      ...(meta.venueId ? { venueId: meta.venueId } : {}),
+      ...(meta.locationId ? { locationId: meta.locationId } : {}),
+    });
+  }
+
   refresh(): Promise<LiveInventory> {
     if (this.inFlight) return this.inFlight;
     if (this.stopped)
@@ -492,6 +864,12 @@ export class LiveInventoryService {
             if (!name) throw new Error("Hall metadata unavailable");
             names.set(hallId, name);
             this.hallNames.set(mapId, { name, expires: now + 24 * 3600_000 });
+            const normalized = normalizeSeatMapLayout(mapId, map, {
+              hallId,
+              hallName: name,
+              fetchedAt: new Date(now).toISOString(),
+            });
+            this.cacheSeatMapLayout(mapId, normalized, now);
           } catch (error) {
             signal.throwIfAborted();
             // Do not poison the negative cache for transient per-request timeouts.
@@ -597,7 +975,7 @@ export class LiveInventoryService {
       movies,
       branches,
       shows,
-      halls: aggregateHalls(shows, now),
+      halls: aggregateHalls(shows, now, branches, this.seatMapLayouts),
       changes: [],
       counts: {
         nowShowingMovies: 0,
@@ -609,22 +987,60 @@ export class LiveInventoryService {
   }
 }
 
-function aggregateHalls(shows: LiveShow[], now: number): LiveHall[] {
+function aggregateHalls(
+  shows: LiveShow[],
+  now: number,
+  branches: LiveBranch[] = [],
+  seatMapLayouts?: Map<string, { layout: LiveSeatMapLayout; expires: number }>,
+): LiveHall[] {
+  const branchLocationById = new Map(branches.map((b) => [b.id, b.locationId]));
   const halls = new Map<string, LiveHall>();
   for (const show of shows) {
     if (!show.startsAt || Date.parse(show.startsAt) <= now) continue;
     const key = `${show.venueId}:${show.hall.id}`;
+    const cachedLayout = show.seatMapId
+      ? seatMapLayouts?.get(show.seatMapId)?.layout
+      : undefined;
     const hall = halls.get(key) || {
       key,
       id: show.hall.id,
       name: show.hall.name,
+      ...(parseHallNumber(show.hall.name) !== undefined
+        ? { hallNumber: parseHallNumber(show.hall.name) }
+        : {}),
       nameResolved: show.hallNameResolved,
       branchId: show.venueId!,
+      locationId:
+        branchLocationById.get(show.venueId || "") ||
+        STAR_CINEPLEX_LOCATIONS.find((l) => l.venueId === show.venueId)?.id ||
+        show.venueId ||
+        "",
       branchName: show.cinema.name,
+      ...(show.seatMapId ? { seatMapId: show.seatMapId } : {}),
+      totalSeats: cachedLayout?.totalSeats || show.totalSeats || 0,
+      rowCount: cachedLayout?.rowCount || 0,
+      rows: cachedLayout ? [...cachedLayout.rows] : [],
+      categories: cachedLayout ? [...cachedLayout.categories] : [],
+      screenTypes: [],
       scheduledShows: 0,
       openShows: 0,
       reportedAvailableSeats: 0,
     };
+    if (!hall.seatMapId && show.seatMapId) {
+      hall.seatMapId = show.seatMapId;
+    }
+    if (cachedLayout) {
+      if (cachedLayout.totalSeats > 0) hall.totalSeats = cachedLayout.totalSeats;
+      if (cachedLayout.rowCount > 0) hall.rowCount = cachedLayout.rowCount;
+      if (cachedLayout.rows.length > 0) hall.rows = [...cachedLayout.rows];
+      if (cachedLayout.categories.length > 0)
+        hall.categories = [...cachedLayout.categories];
+    } else if (show.totalSeats > hall.totalSeats) {
+      hall.totalSeats = show.totalSeats;
+    }
+    if (!hall.screenTypes.includes(show.screenType)) {
+      hall.screenTypes.push(show.screenType);
+    }
     hall.scheduledShows++;
     if (show.ticketStatus === "open") {
       hall.openShows++;

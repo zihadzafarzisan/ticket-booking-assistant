@@ -1,10 +1,15 @@
 import { TIME_SLOT_CONFIG, type TimeSlot } from "../../packages/core/src";
-import { SEAT_CATEGORY_OPTIONS, type ExtendedTaskInput } from "./types";
+import {
+  SEAT_CATEGORY_OPTIONS,
+  SEAT_ROWS,
+  type ExtendedTaskInput,
+} from "./types";
 
 export default function BookingPreferences({
   allowedRows,
   preferredTimes,
   preferredCategory,
+  availableRows,
   onRowsChange,
   onTimesChange,
   onCategoryChange,
@@ -12,10 +17,14 @@ export default function BookingPreferences({
   allowedRows: string[];
   preferredTimes: TimeSlot[];
   preferredCategory?: ExtendedTaskInput["preferredCategory"];
+  availableRows?: readonly string[];
   onRowsChange(rows: string[]): void;
   onTimesChange(times: TimeSlot[]): void;
   onCategoryChange?(category: ExtendedTaskInput["preferredCategory"]): void;
 }) {
+  const rowChoices = (availableRows?.length ? [...availableRows] : [...SEAT_ROWS])
+    .concat(allowedRows)
+    .filter((row, index, rows) => rows.indexOf(row) === index);
   return (
     <>
       <section className="field" aria-label="Preferred showtimes">
@@ -92,27 +101,7 @@ export default function BookingPreferences({
           </button>
         </div>
         <div className="row-choices">
-          {[
-            "A",
-            "B",
-            "C",
-            "D",
-            "E",
-            "F",
-            "G",
-            "H",
-            "I",
-            "J",
-            "K",
-            "L",
-            "M",
-            "N",
-            "O",
-            "P",
-          ]
-            .concat(allowedRows)
-            .filter((row, index, rows) => rows.indexOf(row) === index)
-            .map((row) => (
+          {rowChoices.map((row) => (
               <button
                 key={row}
                 type="button"
