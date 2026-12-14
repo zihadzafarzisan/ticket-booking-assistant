@@ -45,7 +45,7 @@ export function SniperForm({
   // Preferences
   const [showPreferences, setShowPreferences] = useState(false);
   const [preferredCategory, setPreferredCategory] = useState<'any' | 'regular' | 'premium' | 'vip'>('any');
-  const [preferredRow, setPreferredRow] = useState<'any' | 'center' | 'back' | 'front'>('center');
+  const [preferredRow] = useState<'any' | 'center' | 'back' | 'front'>('center');
   const [preferredTimes, setPreferredTimes] = useState<TimeSlot[]>(['afternoon', 'evening']);
   const [allowedRows, setAllowedRows] = useState<string[]>(['B', 'C', 'D', 'E', 'F']);
   const [preferredLocationIds, setPreferredLocationIds] = useState<string[]>(['bashundhara', 'sony-square', 'sks-tower', 'shimanto-shambhar']);

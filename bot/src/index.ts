@@ -135,7 +135,16 @@ export async function startBot(
     unsubscribeTerminal = undefined;
     closeEvents();
     await inventory.stop();
-    await new Promise<void>((done) => server.close(() => done()));
+    server.closeIdleConnections?.();
+    const forceCloseTimer = setTimeout(() => {
+      server.closeAllConnections?.();
+    }, 2000);
+    forceCloseTimer.unref?.();
+    try {
+      await new Promise<void>((done) => server.close(() => done()));
+    } finally {
+      clearTimeout(forceCloseTimer);
+    }
     await runner.shutdown();
   };
   return {
@@ -154,6 +163,9 @@ function parseWatchArgs(argv: string[]) {
   const portIndex = argv.indexOf("--port");
   const portArg = portIndex >= 0 ? argv[portIndex + 1] : undefined;
   const port = Number(portArg || process.env.BOT_PORT || 4317);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid port "${portArg || process.env.BOT_PORT}".`);
+  }
   return { watch, port };
 }
 
@@ -169,7 +181,12 @@ if (process.env.BOT_EMBEDDED !== "1") {
       .then(({ close }) => {
         for (const signal of ["SIGINT", "SIGTERM"] as const)
           process.once(signal, () => {
-            void close().then(() => process.exit(0));
+            void close()
+              .then(() => process.exit(0))
+              .catch((err) => {
+                console.error(`Shutdown error: ${(err as Error).message}`);
+                process.exit(1);
+              });
           });
       })
       .catch((error) => {

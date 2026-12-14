@@ -43,10 +43,32 @@ const strings = (value: unknown) =>
   Array.isArray(value)
     ? value.filter((x): x is string => typeof x === "string")
     : [];
-function records(value: unknown, label: string): RecordValue[] {
-  if (!Array.isArray(value) || value.some((x) => !text(object(x).id)))
+function records(
+  value: unknown,
+  label: string,
+  warnings: string[],
+): RecordValue[] {
+  if (!Array.isArray(value))
     throw new Error(`Unexpected ${label} response from Star Cineplex.`);
-  return value.map(object);
+  const valid: RecordValue[] = [];
+  let skipped = 0;
+  for (const item of value) {
+    const rec = object(item);
+    if (!text(rec.id)) {
+      skipped++;
+      continue;
+    }
+    valid.push(rec);
+  }
+  if (value.length > 0 && valid.length === 0) {
+    throw new Error(`Unexpected ${label} response from Star Cineplex.`);
+  }
+  if (skipped > 0) {
+    warnings.push(
+      `Skipped ${skipped} malformed ${label} record${skipped === 1 ? "" : "s"} missing an identifier.`,
+    );
+  }
+  return valid;
 }
 const format = (raw: unknown): ScreenType => {
   const value = text(raw).toLowerCase();
@@ -192,7 +214,13 @@ export class LiveInventoryService {
     };
   }
   private emit() {
-    for (const listener of this.listeners) listener();
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch {
+        /* isolate subscriber errors */
+      }
+    }
   }
   start() {
     if (this.timer) return;
@@ -267,7 +295,7 @@ export class LiveInventoryService {
     };
     return base;
   }
-  async fresh(maxAgeMs = 450, signal?: AbortSignal): Promise<LiveInventory> {
+  async fresh(maxAgeMs = 1500, signal?: AbortSignal): Promise<LiveInventory> {
     signal?.throwIfAborted();
     if (
       this.data &&
@@ -365,9 +393,10 @@ export class LiveInventoryService {
       ),
     );
     signal.throwIfAborted();
-    const rawMovies = records(moviePayload, "movie catalog");
-    const rawVenues = records(venuePayload, "branches");
-    const rawShows = records(showPayload, "shows").filter(
+    const warnings: string[] = [];
+    const rawMovies = records(moviePayload, "movie catalog", warnings);
+    const rawVenues = records(venuePayload, "branches", warnings);
+    const rawShows = records(showPayload, "shows", warnings).filter(
       (show) => show.ownerOrgId === STAR_ORG_ID,
     );
     const movieIds = new Set(rawShows.map((show) => text(show.movieId)));
@@ -405,24 +434,33 @@ export class LiveInventoryService {
         active: venue.isActive === true,
       }));
     const branchMap = new Map(branches.map((branch) => [branch.id, branch]));
-    const validShows = rawShows.filter(
+    const candidateShows = rawShows.filter(
       (show) =>
         movieMap.has(text(show.movieId)) && branchMap.has(text(show.venueId)),
     );
-    if (
-      validShows.some(
-        (show) => !text(show.hallId) || !text(show.date) || !text(show.time),
-      )
-    )
+    const validShows: RecordValue[] = [];
+    let skippedMalformedShows = 0;
+    for (const show of candidateShows) {
+      if (!text(show.hallId) || !text(show.date) || !text(show.time)) {
+        skippedMalformedShows++;
+        continue;
+      }
+      validShows.push(show);
+    }
+    if (candidateShows.length > 0 && validShows.length === 0) {
       throw new Error("Unexpected show schedule fields from Star Cineplex.");
-    const warnings: string[] = [];
+    }
+    if (skippedMalformedShows > 0) {
+      warnings.push(
+        `Skipped ${skippedMalformedShows} show${skippedMalformedShows === 1 ? "" : "s"} with incomplete schedule fields.`,
+      );
+    }
     const now = this.now();
     const maps = new Map<string, string>();
     for (const show of validShows)
       if (text(show.seatMapId) && text(show.hallId))
         maps.set(text(show.hallId), text(show.seatMapId));
     const names = new Map<string, string>();
-    const metadataSignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
     const queue = [...maps];
     for (let offset = 0; offset < queue.length; offset += 4)
       await Promise.all(
@@ -436,12 +474,14 @@ export class LiveInventoryService {
               );
             return;
           }
+          const reqTimeout = AbortSignal.timeout(4000);
+          const reqSignal = AbortSignal.any([signal, reqTimeout]);
           try {
-            metadataSignal.throwIfAborted();
+            reqSignal.throwIfAborted();
             const map = object(
               await this.fetcher(
                 `https://api.kichole.com/inventory/api/seat-maps/${encodeURIComponent(mapId)}`,
-                metadataSignal,
+                reqSignal,
               ),
             );
             if (map.hallId !== hallId || !text(map.name))
@@ -454,7 +494,10 @@ export class LiveInventoryService {
             this.hallNames.set(mapId, { name, expires: now + 24 * 3600_000 });
           } catch (error) {
             signal.throwIfAborted();
-            this.hallNames.set(mapId, { name: "", expires: now + 5 * 60_000 });
+            // Do not poison the negative cache for transient per-request timeouts.
+            if (!reqTimeout.aborted) {
+              this.hallNames.set(mapId, { name: "", expires: now + 5 * 60_000 });
+            }
             warnings.push(
               `Hall ${hallId.slice(0, 8)}: public name unavailable; showing its identifier.`,
             );
@@ -485,7 +528,9 @@ export class LiveInventoryService {
         const rawFormat = format(raw.format);
         const hallFormat = format(resolvedHallName);
         const screenType =
-          (rawFormat === "2d" || rawFormat === "standard") &&
+          (rawFormat === "2d" ||
+            rawFormat === "3d" ||
+            rawFormat === "standard") &&
           ["imax", "dolby_atmos", "4dx"].includes(hallFormat)
             ? hallFormat
             : rawFormat;

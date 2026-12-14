@@ -44,7 +44,7 @@ export abstract class CinemaAdapter {
   /**
    * Search for movies by name
    */
-  abstract searchMovies(query: string): Promise<Movie[]>;
+  abstract searchMovies(query: string, signal?: AbortSignal): Promise<Movie[]>;
 
   /**
    * Get showtimes for a movie
@@ -52,12 +52,16 @@ export abstract class CinemaAdapter {
   abstract getShowtimes(
     movie: Movie,
     filters?: ShowtimeFilters,
+    signal?: AbortSignal,
   ): Promise<Showtime[]>;
 
   /**
    * Get seat map for a showtime
    */
-  abstract getSeatMap(showtime: Showtime): Promise<SeatMap>;
+  abstract getSeatMap(
+    showtime: Showtime,
+    signal?: AbortSignal,
+  ): Promise<SeatMap>;
 
   /**
    * Select seats on the booking page
@@ -81,7 +85,19 @@ export abstract class CinemaAdapter {
    * Check if this adapter can handle a given URL
    */
   canHandleUrl(url: string): boolean {
-    return this.supportedDomains.some((domain) => url.includes(domain));
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        return false;
+      }
+      const host = parsed.hostname.toLowerCase();
+      return this.supportedDomains.some((domain) => {
+        const clean = domain.toLowerCase();
+        return host === clean || host.endsWith(`.${clean}`);
+      });
+    } catch {
+      return false;
+    }
   }
 
   /**

@@ -10,10 +10,13 @@
  */
 import { deflateSync } from 'zlib';
 import { existsSync, statSync, mkdirSync, writeFileSync } from 'fs';
-import { resolve } from 'path';
+import { dirname, resolve } from 'path';
+import { fileURLToPath } from 'url';
 
 const SIZES = [16, 32, 48, 128];
-const outDir = resolve(process.cwd(), 'public/icons');
+const [R, G, B] = [220, 38, 38];
+const scriptDir = dirname(fileURLToPath(import.meta.url));
+const outDir = resolve(scriptDir, '../public/icons');
 
 // If custom icons already exist, do not overwrite with placeholders
 const icon128 = resolve(outDir, 'icon-128.png');

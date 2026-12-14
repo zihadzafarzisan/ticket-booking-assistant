@@ -547,10 +547,12 @@ export async function watchBotTerminal(
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
-        let splitIdx = buffer.indexOf("\n\n");
+        let splitIdx = buffer.search(/\r?\n\r?\n/);
         while (splitIdx !== -1) {
+          const sepMatch = buffer.slice(splitIdx).match(/^\r?\n\r?\n/);
+          const sepLen = sepMatch ? sepMatch[0].length : 2;
           const frame = buffer.slice(0, splitIdx);
-          buffer = buffer.slice(splitIdx + 2);
+          buffer = buffer.slice(splitIdx + sepLen);
           currentEvent = "message";
           const dataLines: string[] = [];
           for (const rawLine of frame.split(/\r?\n/)) {
@@ -568,8 +570,21 @@ export async function watchBotTerminal(
               // Ignore malformed frames
             }
           }
-          splitIdx = buffer.indexOf("\n\n");
+          splitIdx = buffer.search(/\r?\n\r?\n/);
         }
+      }
+      if (!signal.aborted) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 2000);
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
       }
     } catch (error) {
       if (signal.aborted) break;

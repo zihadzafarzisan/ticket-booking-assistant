@@ -55,6 +55,7 @@ interface ApiShow {
   totalSeats: number;
   availableSeats: number;
   pricing?: Array<{ category: string; price: number }>;
+  priceRange?: { minPaisa?: number; maxPaisa?: number };
 }
 
 interface ApiSeatMap {
@@ -89,11 +90,16 @@ export class StarCineplexAdapter extends CinemaAdapter {
   // In-memory caches to minimize latency
   private cachedMovies: Movie[] | null = null;
   private cachedVenues: Map<string, Cinema> = new Map();
-  private cachedSeatMaps: Map<string, ApiSeatMap> = new Map();
+  private lastVenuesFetchTime = 0;
+  private cachedSeatMaps: Map<string, { data: ApiSeatMap; expiresAt: number }> =
+    new Map();
   private pendingSeatMapFetches: Map<string, Promise<ApiSeatMap | null>> =
     new Map();
   private lastFetchTime = 0;
   private readonly CACHE_TTL_MS = 60_000; // 1 minute
+  private readonly VENUES_TTL_MS = 5 * 60_000; // 5 minutes
+  private readonly SEAT_MAP_TTL_MS = 10 * 60_000; // 10 minutes
+  private readonly MAX_CACHED_SEAT_MAPS = 64;
 
   /**
    * Search for movies by name across Star Cineplex catalog
@@ -122,13 +128,12 @@ export class StarCineplexAdapter extends CinemaAdapter {
       return this.cachedMovies;
     }
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
       const res = await fetch(`${CATALOG_API}/movies`, {
         signal: controller.signal,
       });
-      clearTimeout(timeoutId);
 
       if (!res.ok) {
         throw new Error(`Failed to fetch movies: HTTP ${res.status}`);
@@ -148,6 +153,8 @@ export class StarCineplexAdapter extends CinemaAdapter {
     } catch (err) {
       console.error("[StarCineplexAdapter] Movie fetch error:", err);
       return this.cachedMovies || [];
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
@@ -155,25 +162,29 @@ export class StarCineplexAdapter extends CinemaAdapter {
    * Fetch venues (branches) for Star Cineplex
    */
   private async getVenues(): Promise<Map<string, Cinema>> {
-    if (this.cachedVenues.size > 0) {
+    const now = Date.now();
+    if (
+      this.cachedVenues.size > 0 &&
+      now - this.lastVenuesFetchTime < this.VENUES_TTL_MS
+    ) {
       return this.cachedVenues;
     }
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
       const res = await fetch(`${CATALOG_API}/venues?orgId=${ORG_ID}`, {
         signal: controller.signal,
       });
-      clearTimeout(timeoutId);
 
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const rawVenues = (await res.json()) as ApiVenue[];
 
+      const nextVenues = new Map<string, Cinema>();
       for (const v of rawVenues) {
         const venueName = v.name?.en || v.name?.bn || "Star Cineplex";
         const locationName = v.cityName ? `${v.cityName}` : v.address?.en || "";
-        this.cachedVenues.set(v.id, {
+        nextVenues.set(v.id, {
           id: v.id,
           name: `Star Cineplex (${venueName})`,
           location: locationName,
@@ -181,8 +192,12 @@ export class StarCineplexAdapter extends CinemaAdapter {
           website: "https://starcineplex.com",
         });
       }
+      this.cachedVenues = nextVenues;
+      this.lastVenuesFetchTime = now;
     } catch (err) {
       console.error("[StarCineplexAdapter] Venue fetch error:", err);
+    } finally {
+      clearTimeout(timeoutId);
     }
 
     return this.cachedVenues;
@@ -199,14 +214,18 @@ export class StarCineplexAdapter extends CinemaAdapter {
       const venues = await this.getVenues();
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 8000);
-      const res = await fetch(
-        `${INVENTORY_API}/shows?orgId=${ORG_ID}&_t=${Date.now()}`,
-        {
-          signal: controller.signal,
-          cache: "no-store",
-        },
-      );
-      clearTimeout(timeoutId);
+      let res: Response;
+      try {
+        res = await fetch(
+          `${INVENTORY_API}/shows?orgId=${ORG_ID}&_t=${Date.now()}`,
+          {
+            signal: controller.signal,
+            cache: "no-store",
+          },
+        );
+      } finally {
+        clearTimeout(timeoutId);
+      }
 
       if (!res.ok) {
         throw new Error(`Failed to fetch shows: HTTP ${res.status}`);
@@ -228,8 +247,10 @@ export class StarCineplexAdapter extends CinemaAdapter {
 
         // Parse show start timestamp in Bangladesh timezone (+06:00)
         try {
+          const normalizedTime =
+            show.time.length === 5 ? `${show.time}:00` : show.time;
           const showDateTime = new Date(
-            `${show.date}T${show.time}:00+06:00`,
+            `${show.date}T${normalizedTime}+06:00`,
           ).getTime();
           if (!isNaN(showDateTime) && showDateTime - nowTs < minLeadTimeMs) {
             return false; // Skip shows starting in < 65 minutes or already past
@@ -249,10 +270,20 @@ export class StarCineplexAdapter extends CinemaAdapter {
         };
 
         const screenType = this.parseScreenType(show.format);
-        // Pricing in paisa (e.g. 50000 paisa = 500 BDT)
-        const priceInBdt = show.pricing?.[0]?.price
-          ? Math.round(show.pricing[0].price / 100)
-          : 500;
+        // Pricing in paisa (e.g. 50000 paisa = 500 BDT); prefer minPaisa or minimum pricing entry
+        const validPrices = (show.pricing || [])
+          .map((p) => p?.price)
+          .filter((p): p is number => typeof p === "number" && Number.isFinite(p) && p >= 0);
+        const minPaisa =
+          typeof show.priceRange?.minPaisa === "number" &&
+          Number.isFinite(show.priceRange.minPaisa) &&
+          show.priceRange.minPaisa >= 0
+            ? show.priceRange.minPaisa
+            : validPrices.length > 0
+              ? Math.min(...validPrices)
+              : undefined;
+        const priceInBdt =
+          minPaisa !== undefined ? Math.round(minPaisa / 100) : 500;
 
         return {
           id: show.id,
@@ -279,7 +310,7 @@ export class StarCineplexAdapter extends CinemaAdapter {
           totalSeats: show.totalSeats,
           seatMapId: show.seatMapId,
           venueId: show.venueId,
-          bookingUrl: `https://kichole.com/shows/${show.id}/seats?tenant=star-cineplex`,
+          bookingUrl: `https://kichole.com/shows/${encodeURIComponent(show.id)}/seats?tenant=star-cineplex`,
         };
       });
 
@@ -309,51 +340,90 @@ export class StarCineplexAdapter extends CinemaAdapter {
   /**
    * Fetch the real physical seat map for a showtime and parse it into normalized format
    */
-  async getSeatMap(showtime: Showtime): Promise<SeatMap> {
+  async getSeatMap(
+    showtime: Showtime,
+    signal?: AbortSignal,
+  ): Promise<SeatMap> {
+    signal?.throwIfAborted();
     if (!showtime.seatMapId) {
       return this.generateFallbackSeatMap(showtime);
     }
 
     try {
-      let rawMap = this.cachedSeatMaps.get(showtime.seatMapId);
+      const now = Date.now();
+      const cachedEntry = this.cachedSeatMaps.get(showtime.seatMapId);
+      let rawMap =
+        cachedEntry && cachedEntry.expiresAt > now
+          ? cachedEntry.data
+          : undefined;
       if (!rawMap) {
+        if (cachedEntry) this.cachedSeatMaps.delete(showtime.seatMapId);
         let fetchPromise = this.pendingSeatMapFetches.get(showtime.seatMapId);
         if (!fetchPromise) {
+          const mapId = showtime.seatMapId;
           fetchPromise = (async () => {
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 6000);
             try {
-              const controller = new AbortController();
-              const timeoutId = setTimeout(() => controller.abort(), 6000);
               const res = await fetch(
-                `${INVENTORY_API}/seat-maps/${showtime.seatMapId}`,
+                `${INVENTORY_API}/seat-maps/${encodeURIComponent(mapId)}`,
                 {
                   signal: controller.signal,
                 },
               );
-              clearTimeout(timeoutId);
               if (res.ok) {
                 const data = (await res.json()) as ApiSeatMap;
-                this.cachedSeatMaps.set(showtime.seatMapId!, data);
+                if (this.cachedSeatMaps.size >= this.MAX_CACHED_SEAT_MAPS) {
+                  const oldestKey = this.cachedSeatMaps.keys().next().value;
+                  if (oldestKey) this.cachedSeatMaps.delete(oldestKey);
+                }
+                this.cachedSeatMaps.set(mapId, {
+                  data,
+                  expiresAt: Date.now() + this.SEAT_MAP_TTL_MS,
+                });
                 return data;
               }
             } catch (err) {
               console.warn(
-                `[StarCineplexAdapter] Seat map fetch error for ${showtime.seatMapId}:`,
+                `[StarCineplexAdapter] Seat map fetch error for ${mapId}:`,
                 err,
               );
             } finally {
-              this.pendingSeatMapFetches.delete(showtime.seatMapId!);
+              clearTimeout(timeoutId);
+              this.pendingSeatMapFetches.delete(mapId);
             }
             return null;
           })();
           this.pendingSeatMapFetches.set(showtime.seatMapId, fetchPromise);
         }
-        rawMap = (await fetchPromise) || undefined;
+        rawMap =
+          (await (signal
+            ? new Promise<ApiSeatMap | null>((resolve, reject) => {
+                if (signal.aborted) {
+                  reject(signal.reason);
+                  return;
+                }
+                const onAbort = () => reject(signal.reason);
+                signal.addEventListener("abort", onAbort, { once: true });
+                fetchPromise!.then(
+                  (value) => {
+                    signal.removeEventListener("abort", onAbort);
+                    resolve(value);
+                  },
+                  (err) => {
+                    signal.removeEventListener("abort", onAbort);
+                    reject(err);
+                  },
+                );
+              })
+            : fetchPromise)) || undefined;
       }
 
       if (rawMap?.sections && rawMap.sections.length > 0) {
         return this.parseApiSeatMap(rawMap, showtime);
       }
     } catch (err) {
+      if (signal?.aborted) throw err;
       console.warn(
         "[StarCineplexAdapter] Failed to load real seat map, using hall fallback:",
         err,
@@ -584,11 +654,14 @@ export class StarCineplexAdapter extends CinemaAdapter {
     available: boolean;
     remainingSeats: number;
   }> {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8000);
     try {
       const res = await fetch(
         `${INVENTORY_API}/shows?orgId=${ORG_ID}&_t=${Date.now()}`,
         {
           cache: "no-store",
+          signal: controller.signal,
         },
       );
       if (res.ok) {
@@ -599,8 +672,10 @@ export class StarCineplexAdapter extends CinemaAdapter {
             !show.status || show.status.toLowerCase() === "selling";
           const nowTs = Date.now();
           try {
+            const normalizedTime =
+              show.time.length === 5 ? `${show.time}:00` : show.time;
             const showDateTime = new Date(
-              `${show.date}T${show.time}:00+06:00`,
+              `${show.date}T${normalizedTime}+06:00`,
             ).getTime();
             if (!isNaN(showDateTime) && showDateTime - nowTs < 65 * 60 * 1000) {
               return {
@@ -618,6 +693,8 @@ export class StarCineplexAdapter extends CinemaAdapter {
       }
     } catch (err) {
       console.warn("[StarCineplexAdapter] Recheck error:", err);
+    } finally {
+      clearTimeout(timeoutId);
     }
 
     // Fail closed when availability cannot be verified.

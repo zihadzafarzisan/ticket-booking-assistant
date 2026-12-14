@@ -18,17 +18,9 @@ import type {
 } from "./contracts";
 import { validateTask } from "./contracts";
 import { TaskStore } from "./store";
-import type { BrowserPort as BaseBrowserPort } from "./browser";
+import type { BrowserPort } from "./browser";
 
-export interface BrowserPort extends BaseBrowserPort {
-  onDisconnect?(listener: () => void): () => void;
-  refreshPage?(
-    taskId: string,
-    targetUrl: string,
-    input: TaskInput,
-    signal: AbortSignal,
-  ): Promise<PageRefreshResult>;
-}
+export type { BrowserPort };
 
 export interface DiscoveryPort {
   search(input: TaskInput, signal: AbortSignal): Promise<Candidate[]>;
@@ -68,11 +60,15 @@ export class BotRunner {
     });
   }
   async init() {
+    let pruned = false;
     for (const task of await this.store.load()) {
       task.pageRefreshCount ??= 0;
       task.pageRefreshState ??= "idle";
       task.consecutiveErrors ??= 0;
       this.tasks.set(task.id, task);
+      if (task.status === "completed" || task.status === "stopped") {
+        if (this.pruneInactiveResults(task)) pruned = true;
+      }
       if (activeStatuses.includes(task.status)) {
         if (task.status === "selecting") {
           task.status = "awaiting_user";
@@ -86,10 +82,19 @@ export class BotRunner {
           task.status = "monitoring";
           task.pageRefreshState = "idle";
           this.log(task, "Monitor restored after bot restart.");
-          this.schedule(task, 1000);
+          this.schedule(task, 1000, false);
+        } else if (
+          task.status === "scheduled" &&
+          task.input.scheduledAt &&
+          Date.parse(task.input.scheduledAt) > Date.now()
+        ) {
+          task.pageRefreshState = "idle";
+          this.log(task, "Scheduled task restored after bot restart.");
+          this.schedule(task, 1000, false);
         } else {
           task.status = "stopped";
           task.pageRefreshState = "idle";
+          this.pruneInactiveResults(task);
           this.log(
             task,
             "Instant search was interrupted. Run it again when ready.",
@@ -98,7 +103,9 @@ export class BotRunner {
         }
       }
     }
-    await this.persist();
+    if (pruned || this.tasks.size > 0) {
+      await this.persist();
+    }
   }
   subscribe(listener: () => void) {
     this.listeners.add(listener);
@@ -127,9 +134,35 @@ export class BotRunner {
     if (!task) throw new Error("Task not found.");
     return task;
   }
+  private pruneInactiveResults(task: BotTask): boolean {
+    if (!task.results.length) return false;
+    const withHandoff = task.results.filter((r) => Boolean(r.handoff));
+    const kept = (withHandoff.length ? withHandoff : task.results.slice(0, 1)).map(
+      (r) => ({
+        ...r,
+        seatBlock: {
+          ...r.seatBlock,
+          seats: [],
+        },
+      }),
+    );
+    const changed =
+      kept.length !== task.results.length ||
+      task.results.some((r) => r.seatBlock.seats.length > 0);
+    if (changed) {
+      task.results = kept;
+    }
+    return changed;
+  }
   private emit() {
     this.seq++;
-    for (const listener of this.listeners) listener();
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch (error) {
+        console.error("Runner subscriber error:", error);
+      }
+    }
   }
   private async persist() {
     await this.store.save([...this.tasks.values()]);
@@ -141,6 +174,18 @@ export class BotRunner {
     level: Activity["level"] = "info",
   ) {
     task.updatedAt = new Date().toISOString();
+    const latest = task.logs[0];
+    if (level === "error" && latest && latest.level === "error") {
+      const stripRepeat = (value: string) =>
+        value.replace(/\s+\(×\d+\)$/, "");
+      if (stripRepeat(latest.message) === message) {
+        const match = latest.message.match(/\(×(\d+)\)$/);
+        const count = (match ? Number(match[1]) : 1) + 1;
+        latest.time = task.updatedAt;
+        latest.message = `${message} (×${count})`;
+        return;
+      }
+    }
     task.logs.unshift({
       id: randomUUID(),
       taskId: task.id,
@@ -181,7 +226,7 @@ export class BotRunner {
     this.schedule(task, 50);
     return structuredClone(task);
   }
-  private schedule(task: BotTask, delay: number) {
+  private schedule(task: BotTask, delay: number, shouldEmit = true) {
     if (this.shuttingDown) return;
     clearTimeout(this.timers.get(task.id));
     const until = task.input.scheduledAt
@@ -189,17 +234,21 @@ export class BotRunner {
       : 0;
     if (until > delay) {
       task.status = "scheduled";
+      task.nextCheckAt = task.input.scheduledAt;
       delay = Math.min(until, 60_000);
+    } else {
+      task.nextCheckAt = new Date(Date.now() + delay).toISOString();
     }
-    task.nextCheckAt = new Date(Date.now() + delay).toISOString();
     this.timers.set(
       task.id,
       setTimeout(() => {
         this.timers.delete(task.id);
-        void this.check(task.id);
+        void this.check(task.id).catch((error) => {
+          console.error(`Scheduled check failed for task ${task.id}:`, error);
+        });
       }, delay),
     );
-    this.emit();
+    if (shouldEmit) this.emit();
   }
   private nextMonitorDelay(
     task: BotTask,
@@ -211,9 +260,9 @@ export class BotRunner {
     if (errors === 0) {
       return useFullInterval ? baseMs : Math.max(50, baseMs - elapsedMs);
     }
-    if (errors <= 3) return baseMs;
-    if (errors <= 6) return Math.min(5_000, baseMs * 2);
-    return Math.min(10_000, baseMs * 4);
+    const exp = Math.min(60_000, baseMs * Math.pow(2, Math.min(errors - 1, 5)));
+    const jitter = 0.85 + Math.random() * 0.3;
+    return Math.min(60_000, Math.max(baseMs, Math.round(exp * jitter)));
   }
   private buildDomDropCandidate(
     task: BotTask,
@@ -287,8 +336,9 @@ export class BotRunner {
     };
   }
   async check(id: string) {
-    const task = this.get(id);
+    const task = this.tasks.get(id);
     if (
+      !task ||
       this.shuttingDown ||
       this.controllers.has(id) ||
       task.status === "stopped" ||
@@ -328,8 +378,11 @@ export class BotRunner {
     let retryableReserveMiss = false;
     const hadDropDetectedBefore = Boolean(task.dropDetectedAt);
     try {
-      if (shouldPersist) await this.persist();
-      else this.emit();
+      // Persist immediately on initial/non-repeat checks; repeat % 30 checks persist once in finally (no double write).
+      if (!isRepeatMonitorCheck) {
+        await this.persist();
+        controller.signal.throwIfAborted();
+      }
       let results = await this.discovery.search(
         task.input,
         controller.signal,
@@ -394,8 +447,18 @@ export class BotRunner {
               }
             } else {
               if (needsDomGate) {
-                results = [];
-                domGateHold = true;
+                if (
+                  task.input.strategy === "each_location" &&
+                  primaryShow &&
+                  results.length > 1
+                ) {
+                  results = results.filter(
+                    (r) => r.showtime.id !== primaryShow.id,
+                  );
+                } else {
+                  results = [];
+                }
+                domGateHold = results.length === 0;
               }
               if (pageResult.warning) {
                 task.pageRefreshState = pageResult.requiresUserAttention
@@ -414,8 +477,18 @@ export class BotRunner {
           } catch (pageError) {
             if (controller.signal.aborted) return;
             if (needsDomGate) {
-              results = [];
-              domGateHold = true;
+              if (
+                task.input.strategy === "each_location" &&
+                primaryShow &&
+                results.length > 1
+              ) {
+                results = results.filter(
+                  (r) => r.showtime.id !== primaryShow.id,
+                );
+              } else {
+                results = [];
+              }
+              domGateHold = results.length === 0;
             }
             task.pageRefreshState = "error";
             const msg = `Page refresh hiccup (API monitoring continues): ${cleanErrorMessage(pageError)}`;
@@ -444,6 +517,7 @@ export class BotRunner {
         );
         task.status = "awaiting_user";
         await this.persist();
+        controller.signal.throwIfAborted();
         if (
           task.input.autoReserve &&
           (task.input.source === "live" || task.input.source === "sandbox")
@@ -454,6 +528,7 @@ export class BotRunner {
             controller.signal,
             true,
           );
+          controller.signal.throwIfAborted();
           if (retryableReserveMiss && !hadDropDetectedBefore) {
             task.dropDetectedAt = undefined;
           }
@@ -514,9 +589,21 @@ export class BotRunner {
               Date.now() - tickStartedAt,
               domGateHold || retryableReserveMiss,
             ),
+            false,
           );
-        if (shouldPersist) await this.persist();
-        else this.emit();
+        if (shouldPersist) {
+          try {
+            await this.persist();
+          } catch (persistError) {
+            console.error(
+              `Failed to persist task state for ${id}:`,
+              persistError,
+            );
+            this.emit();
+          }
+        } else {
+          this.emit();
+        }
       }
     }
   }
@@ -528,11 +615,15 @@ export class BotRunner {
     const normalizedAcquired = handoff.selectedSeats.map(
       (label) => normalizeSeatLabel(label) || label.trim().toUpperCase(),
     );
-    if (normalizedAcquired.length !== task.input.requiredSeats) {
+    const uniqueAcquired = new Set(normalizedAcquired);
+    if (
+      normalizedAcquired.length !== task.input.requiredSeats ||
+      uniqueAcquired.size !== task.input.requiredSeats
+    ) {
       return {
         ...handoff,
         status: "awaiting_user",
-        message: `Expected ${task.input.requiredSeats} verified seat(s), but ${normalizedAcquired.length} were reported. Review the browser before paying.`,
+        message: `Expected ${task.input.requiredSeats} unique verified seat(s), but ${uniqueAcquired.size} were reported. Review the browser before paying.`,
       };
     }
     if (task.input.exactSeatsOnly && task.input.targetSeats?.length) {
@@ -576,9 +667,11 @@ export class BotRunner {
     } else targets = task.results.slice(0, 1);
     if (!targets.length)
       throw new Error("No seat option is available. Run another check.");
+    signal.throwIfAborted();
     task.status = "selecting";
     task.pageRefreshState = "selecting";
     await this.persist();
+    signal.throwIfAborted();
     for (const result of targets) {
       signal.throwIfAborted();
       if (result.handoff?.status === "awaiting_payment") continue;
@@ -587,6 +680,7 @@ export class BotRunner {
         `Opening ${result.showtime.cinema.name} at ${result.showtime.time}.`,
       );
       await this.persist();
+      signal.throwIfAborted();
       const rawHandoff = await this.browser.reserve(
         task.id,
         result.showtime,
@@ -661,7 +755,17 @@ export class BotRunner {
       }
     } finally {
       if (this.controllers.get(id) === controller) this.controllers.delete(id);
-      await this.persist();
+      if (!controller.signal.aborted) {
+        try {
+          await this.persist();
+        } catch (persistError) {
+          console.error(
+            `Failed to persist reservation state for ${id}:`,
+            persistError,
+          );
+          this.emit();
+        }
+      }
     }
   }
   async stop(id: string) {
@@ -682,6 +786,7 @@ export class BotRunner {
     task.status = "stopped";
     task.nextCheckAt = undefined;
     task.pageRefreshState = "idle";
+    this.pruneInactiveResults(task);
     this.log(
       task,
       "Task stopped. No further automated checks will run.",
@@ -733,6 +838,7 @@ export class BotRunner {
     task.pageRefreshState = "idle";
     this.lastPageWarnings.delete(id);
     this.domGatedShows.delete(id);
+    await this.browser.cancel(id).catch(() => {});
     this.log(task, "Search preferences updated. Checking again.");
     await this.persist();
     this.schedule(task, 50);
@@ -746,6 +852,7 @@ export class BotRunner {
       );
     await this.stop(id);
     task.status = "completed";
+    this.pruneInactiveResults(task);
     this.log(task, "Marked complete by you.", "success");
     await this.persist();
     return task;
@@ -757,6 +864,7 @@ export class BotRunner {
     this.tasks.delete(id);
     this.lastPageWarnings.delete(id);
     this.domGatedShows.delete(id);
+    await this.browser.cancel(id).catch(() => {});
     await this.persist();
   }
   async focus(id: string, key: string) {

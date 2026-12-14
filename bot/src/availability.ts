@@ -154,14 +154,28 @@ export function explainMovieAvailability(
       title: "Hall filter excludes every show",
       message: `Published halls for these showtimes are ${[...new Set(times.map((show) => show.hall.name))].sort().join(", ")}. Clear or change the hall filter to search them.`,
     };
-  const available = movieDateAvailability(
-    halls,
-    branches,
-    halls[0].movie.id,
-    input.targetDate,
-    input.locationIds,
-    input.requiredSeats,
-  );
+  const matchedMovieIds = [...new Set(halls.map((show) => show.movie.id))];
+  const stateRank: Record<AvailabilityState, number> = {
+    available: 0,
+    insufficient: 1,
+    not_open: 2,
+    sold_out: 3,
+    closed: 4,
+    unknown: 5,
+    unpublished: 6,
+  };
+  const available = matchedMovieIds
+    .map((movieId) =>
+      movieDateAvailability(
+        halls,
+        branches,
+        movieId,
+        input.targetDate,
+        input.locationIds,
+        input.requiredSeats,
+      ),
+    )
+    .sort((a, b) => stateRank[a.state] - stateRank[b.state])[0];
   return {
     title: availabilityLabels[available.state],
     message:

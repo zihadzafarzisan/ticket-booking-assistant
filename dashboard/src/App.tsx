@@ -208,6 +208,153 @@ function LogList({
   );
 }
 
+function readSoundPreference(): boolean {
+  try {
+    return localStorage.getItem("cinebot:sound") === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeSoundPreference(enabled: boolean): void {
+  try {
+    localStorage.setItem("cinebot:sound", enabled ? "1" : "0");
+  } catch {}
+}
+
+function CountdownSeconds({
+  targetIso,
+  prefix,
+}: {
+  targetIso: string;
+  prefix: string;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [targetIso]);
+  const secs = Math.max(0, Math.ceil((Date.parse(targetIso) - now) / 1000));
+  return (
+    <>
+      {prefix}
+      {secs}s
+    </>
+  );
+}
+
+function LastCheckRelative({
+  lastCheckAt,
+  isLiveRefreshing,
+}: {
+  lastCheckAt: string;
+  isLiveRefreshing: boolean;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!isLiveRefreshing) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [lastCheckAt, isLiveRefreshing]);
+  const ageSec = Math.floor(Math.max(0, now - Date.parse(lastCheckAt)) / 1000);
+  return (
+    <>
+      Last {formatDhakaTime(lastCheckAt)}
+      {isLiveRefreshing ? ` (${ageSec}s ago)` : ""}
+    </>
+  );
+}
+
+function TaskRow({
+  task,
+  isSelected,
+  isBusy,
+  onOpen,
+  onFocus,
+}: {
+  task: ExtendedBotTask;
+  isSelected: boolean;
+  isBusy: boolean;
+  onOpen: (task: ExtendedBotTask) => void;
+  onFocus: (task: ExtendedBotTask, key: string) => void;
+}) {
+  const handoffCandidate = findPrimaryHandoff(task);
+  const handoffHost = formatHandoffHost(handoffCandidate?.handoff?.url);
+  const showFocusBtn =
+    Boolean(handoffCandidate) &&
+    !handoffCandidate?.simulated &&
+    attention.includes(task.status);
+  return (
+    <div className={`task-row-item ${isSelected ? "is-selected" : ""}`}>
+      <button
+        className={`task-row ${isSelected ? "is-selected" : ""}`}
+        onClick={() => onOpen(task)}
+      >
+        <MovieTile title={task.input.movieName} small />
+        <div className="task-name">
+          <strong>{task.input.movieName}</strong>
+          <span>
+            {task.input.mode === "monitor" ? "Drop monitor" : "Instant search"}{" "}
+            <b>·</b> {formatDate(task.input.targetDate)} <b>·</b>{" "}
+            {task.input.requiredSeats} seats{" "}
+            {handoffCandidate?.handoff?.selectedSeats?.length ? (
+              <>
+                <b>·</b> {handoffCandidate.handoff.selectedSeats.join(", ")}{" "}
+              </>
+            ) : task.input.targetSeats?.length ? (
+              <>
+                <b>·</b> {task.input.targetSeats.join(", ")}{" "}
+              </>
+            ) : null}
+            {handoffHost && attention.includes(task.status) && (
+              <>
+                <b>·</b> <em className="gateway-host-tag">{handoffHost}</em>{" "}
+              </>
+            )}
+            {task.input.source === "demo" && <em>DEMO</em>}
+            {task.input.source === "sandbox" && <em>SANDBOX</em>}
+          </span>
+        </div>
+        <Status status={task.status} />
+        <span className="row-checks">
+          {task.checks} check{task.checks === 1 ? "" : "s"}
+        </span>
+        <Icon name="chevron" size={17} />
+      </button>
+      {showFocusBtn && handoffCandidate && (
+        <div className="task-row-handoff-bar">
+          <span className="task-row-handoff-meta">
+            <Icon name="browser" size={13} />
+            <span>
+              Individual payment tab
+              {handoffHost ? (
+                <>
+                  {" · "}
+                  <strong>{handoffHost}</strong>
+                </>
+              ) : null}
+            </span>
+          </span>
+          <button
+            type="button"
+            data-testid={`focus-payment-btn-${task.id}`}
+            className="button primary compact"
+            disabled={isBusy}
+            onClick={() => onFocus(task, handoffCandidate.key)}
+          >
+            <Icon name="external" size={12} />
+            {task.status === "awaiting_payment"
+              ? "Focus payment gateway"
+              : "Open payment tab"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   const [snapshot, setSnapshot] = useState<ExtendedSnapshot>({
     tasks: [],
@@ -229,14 +376,14 @@ export default function App() {
   const [editingTaskId, setEditingTaskId] = useState<string>();
   const [inspecting, setInspecting] = useState<ExtendedCandidate>();
   const [creating, setCreating] = useState(false);
-  const [busy, setBusy] = useState("");
+  const [busyPaths, setBusyPaths] = useState<string[]>([]);
+  const isBusy = busyPaths.length > 0;
+  const isOpeningBrowser = busyPaths.includes("/browser/open");
   const [toast, setToast] = useState<{ message: string; error?: boolean }>();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [logFilter, setLogFilter] = useState("all");
-  const [sound, setSound] = useState(
-    () => localStorage.getItem("cinebot:sound") === "1",
-  );
+  const [sound, setSound] = useState(() => readSoundPreference());
   const [notificationPermission, setNotificationPermission] = useState<
     NotificationPermission | "unsupported"
   >(() =>
@@ -244,9 +391,26 @@ export default function App() {
       ? Notification.permission
       : "unsupported",
   );
+  const baselineReady = useRef(false);
   const notified = useRef(new Map<string, TaskStatus>());
   const notifiedFound = useRef(new Map<string, string>());
   const latestSnapshot = useRef({ startedAt: "", seq: -1 });
+  const seedBaseline = (value: ExtendedSnapshot) => {
+    baselineReady.current = true;
+    notified.current.clear();
+    notifiedFound.current.clear();
+    for (const task of value.tasks) {
+      if (alertStatuses.includes(task.status)) {
+        notified.current.set(task.id, task.status);
+      }
+      if (task.dropDetectedAt || task.results.length > 0) {
+        notifiedFound.current.set(
+          task.id,
+          task.dropDetectedAt || task.results[0]?.key || "found",
+        );
+      }
+    }
+  };
   const applySnapshot = (value: ExtendedSnapshot) => {
     const seq = value.seq ?? 0;
     if (
@@ -259,13 +423,10 @@ export default function App() {
   };
   const soundRef = useRef(sound);
   soundRef.current = sound;
-  const [clock, setClock] = useState(Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setClock(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, []);
   useEffect(() => {
     let mounted = true;
+    let closeStream: (() => void) | undefined;
+    baselineReady.current = false;
     api<LiveInventory>("/live")
       .then((value) => {
         if (mounted) setInventory(value);
@@ -303,23 +464,142 @@ export default function App() {
         if (mounted) setSandbox(value);
       })
       .catch(() => {});
+    const openEventStream = () => {
+      if (!mounted) return;
+      closeStream = subscribe(
+        (value) => {
+          if (!mounted) return;
+          if (!baselineReady.current) {
+            seedBaseline(value);
+            applySnapshot(value);
+            setLoading(false);
+            return;
+          }
+          const activeIds = new Set(value.tasks.map((t) => t.id));
+          for (const id of notified.current.keys()) {
+            if (!activeIds.has(id)) notified.current.delete(id);
+          }
+          for (const id of notifiedFound.current.keys()) {
+            if (!activeIds.has(id)) notifiedFound.current.delete(id);
+          }
+          for (const task of value.tasks) {
+            if (task.status === "queued" || task.status === "stopped") {
+              notifiedFound.current.delete(task.id);
+            }
+            const foundKey =
+              task.dropDetectedAt ||
+              (task.results.length > 0 ? task.results[0]?.key || "found" : "");
+            const willAlertStatus =
+              alertStatuses.includes(task.status) &&
+              notified.current.get(task.id) !== task.status;
+            if (
+              foundKey &&
+              !["stopped", "completed", "error"].includes(task.status) &&
+              notifiedFound.current.get(task.id) !== foundKey
+            ) {
+              notifiedFound.current.set(task.id, foundKey);
+              if (!willAlertStatus) {
+                const foundSeats =
+                  task.results[0]?.seatLabels?.length
+                    ? task.results[0].seatLabels.join(", ")
+                    : task.input.targetSeats?.length
+                      ? task.input.targetSeats.join(", ")
+                      : `${task.input.requiredSeats} seat${task.input.requiredSeats === 1 ? "" : "s"}`;
+                setToast({
+                  message: `Seats found for ${task.input.movieName}: ${foundSeats}!`,
+                });
+                if (
+                  "Notification" in window &&
+                  Notification.permission === "granted"
+                ) {
+                  new Notification(`Seats found: ${task.input.movieName}`, {
+                    body: `${foundSeats} available! Bot is locking your seats.`,
+                  });
+                }
+                if (soundRef.current) playAlertChime("awaiting_payment");
+              }
+            }
+            if (running.includes(task.status)) {
+              notified.current.delete(task.id);
+              continue;
+            }
+            if (
+              alertStatuses.includes(task.status) &&
+              notified.current.get(task.id) !== task.status
+            ) {
+              notified.current.set(task.id, task.status);
+              const acquiredSeats =
+                task.results.find((r) => r.handoff?.selectedSeats?.length)
+                  ?.handoff?.selectedSeats || [];
+              if (task.status === "awaiting_payment") {
+                const seatText = acquiredSeats.length
+                  ? `Seats ${acquiredSeats.join(", ")} locked — `
+                  : "";
+                setToast({
+                  message: `${task.input.movieName}: ${seatText}checkout is ready.`,
+                });
+                if (
+                  "Notification" in window &&
+                  Notification.permission === "granted"
+                )
+                  new Notification("Your movie seats are ready", {
+                    body: `${seatText}Complete payment for ${task.input.movieName} in the cinema browser.`,
+                  });
+                if (soundRef.current) playAlertChime("awaiting_payment");
+              } else if (task.status === "awaiting_user") {
+                const handoffReason = (
+                  task.results.find(
+                    (r) => r.handoff?.status === "awaiting_user",
+                  ) || task.results.find((r) => r.handoff)
+                )?.handoff?.reason;
+                const reasonDetail = formatAwaitingUserReason(handoffReason);
+                setToast({
+                  message: `${task.input.movieName}: ${reasonDetail}`,
+                  error: true,
+                });
+                if (
+                  "Notification" in window &&
+                  Notification.permission === "granted"
+                )
+                  new Notification("Cinema browser needs attention", {
+                    body: `${task.input.movieName}: ${reasonDetail}`,
+                  });
+                if (soundRef.current) playAlertChime("awaiting_user");
+              } else if (task.status === "error") {
+                setToast({
+                  message: `${task.input.movieName}: ${task.error || "mission needs a retry."}`,
+                  error: true,
+                });
+                if (
+                  "Notification" in window &&
+                  Notification.permission === "granted"
+                )
+                  new Notification("Cinebot mission error", {
+                    body: `${task.input.movieName}: ${task.error || "Needs a retry."}`,
+                  });
+                if (soundRef.current) playAlertChime("error");
+              }
+            }
+          }
+          applySnapshot(value);
+          setLoading(false);
+        },
+        setConnected,
+        (value) => {
+          if (mounted) setInventory(value);
+        },
+        (value) => {
+          if (mounted) setSandbox(value);
+        },
+      );
+    };
     api<ExtendedSnapshot>("/state")
       .then((value) => {
         if (mounted) {
+          seedBaseline(value);
           applySnapshot(value);
           setConnected(true);
           setLoading(false);
-          for (const task of value.tasks) {
-            if (alertStatuses.includes(task.status)) {
-              notified.current.set(task.id, task.status);
-            }
-            if (task.dropDetectedAt || task.results.length > 0) {
-              notifiedFound.current.set(
-                task.id,
-                task.dropDetectedAt || task.results[0]?.key || "found",
-              );
-            }
-          }
         }
       })
       .catch((error) => {
@@ -327,129 +607,13 @@ export default function App() {
           setLoading(false);
           setToast({ message: error.message, error: true });
         }
+      })
+      .finally(() => {
+        openEventStream();
       });
-    const close = subscribe(
-      (value) => {
-        if (!mounted) return;
-        const activeIds = new Set(value.tasks.map((t) => t.id));
-        for (const id of notified.current.keys()) {
-          if (!activeIds.has(id)) notified.current.delete(id);
-        }
-        for (const id of notifiedFound.current.keys()) {
-          if (!activeIds.has(id)) notifiedFound.current.delete(id);
-        }
-        for (const task of value.tasks) {
-          if (task.status === "queued" || task.status === "stopped") {
-            notifiedFound.current.delete(task.id);
-          }
-          const foundKey =
-            task.dropDetectedAt ||
-            (task.results.length > 0 ? task.results[0]?.key || "found" : "");
-          const willAlertStatus =
-            alertStatuses.includes(task.status) &&
-            notified.current.get(task.id) !== task.status;
-          if (
-            foundKey &&
-            !["stopped", "completed", "error"].includes(task.status) &&
-            notifiedFound.current.get(task.id) !== foundKey
-          ) {
-            notifiedFound.current.set(task.id, foundKey);
-            if (!willAlertStatus) {
-              const foundSeats =
-                task.results[0]?.seatLabels?.length
-                  ? task.results[0].seatLabels.join(", ")
-                  : task.input.targetSeats?.length
-                    ? task.input.targetSeats.join(", ")
-                    : `${task.input.requiredSeats} seat${task.input.requiredSeats === 1 ? "" : "s"}`;
-              setToast({
-                message: `Seats found for ${task.input.movieName}: ${foundSeats}!`,
-              });
-              if (
-                "Notification" in window &&
-                Notification.permission === "granted"
-              ) {
-                new Notification(`Seats found: ${task.input.movieName}`, {
-                  body: `${foundSeats} available! Bot is locking your seats.`,
-                });
-              }
-              if (soundRef.current) playAlertChime("awaiting_payment");
-            }
-          }
-          if (running.includes(task.status)) {
-            notified.current.delete(task.id);
-            continue;
-          }
-          if (
-            alertStatuses.includes(task.status) &&
-            notified.current.get(task.id) !== task.status
-          ) {
-            notified.current.set(task.id, task.status);
-            const acquiredSeats =
-              task.results.find((r) => r.handoff?.selectedSeats?.length)
-                ?.handoff?.selectedSeats || [];
-            if (task.status === "awaiting_payment") {
-              const seatText = acquiredSeats.length
-                ? `Seats ${acquiredSeats.join(", ")} locked — `
-                : "";
-              setToast({
-                message: `${task.input.movieName}: ${seatText}checkout is ready.`,
-              });
-              if (
-                "Notification" in window &&
-                Notification.permission === "granted"
-              )
-                new Notification("Your movie seats are ready", {
-                  body: `${seatText}Complete payment for ${task.input.movieName} in the cinema browser.`,
-                });
-              if (soundRef.current) playAlertChime("awaiting_payment");
-            } else if (task.status === "awaiting_user") {
-              const handoffReason = (
-                task.results.find((r) => r.handoff?.status === "awaiting_user") ||
-                task.results.find((r) => r.handoff)
-              )?.handoff?.reason;
-              const reasonDetail = formatAwaitingUserReason(handoffReason);
-              setToast({
-                message: `${task.input.movieName}: ${reasonDetail}`,
-                error: true,
-              });
-              if (
-                "Notification" in window &&
-                Notification.permission === "granted"
-              )
-                new Notification("Cinema browser needs attention", {
-                  body: `${task.input.movieName}: ${reasonDetail}`,
-                });
-              if (soundRef.current) playAlertChime("awaiting_user");
-            } else if (task.status === "error") {
-              setToast({
-                message: `${task.input.movieName}: ${task.error || "mission needs a retry."}`,
-                error: true,
-              });
-              if (
-                "Notification" in window &&
-                Notification.permission === "granted"
-              )
-                new Notification("Cinebot mission error", {
-                  body: `${task.input.movieName}: ${task.error || "Needs a retry."}`,
-                });
-              if (soundRef.current) playAlertChime("error");
-            }
-          }
-        }
-        applySnapshot(value);
-        setLoading(false);
-      },
-      setConnected,
-      (value) => {
-        if (mounted) setInventory(value);
-      },
-      (value) => {
-        if (mounted) setSandbox(value);
-      },
-    );
     return () => {
       mounted = false;
-      close();
+      closeStream?.();
     };
   }, []);
   useEffect(() => {
@@ -512,7 +676,7 @@ export default function App() {
     body: unknown = {},
     success?: string,
   ): Promise<boolean> => {
-    setBusy(path);
+    setBusyPaths((prev) => [...prev, path]);
     const taskActionMatch = /^\/tasks\/([^/]+)\/(resume|reserve|check)$/.exec(
       path,
     );
@@ -529,7 +693,11 @@ export default function App() {
       setToast({ message: (error as Error).message, error: true });
       return false;
     } finally {
-      setBusy("");
+      setBusyPaths((prev) => {
+        const idx = prev.indexOf(path);
+        if (idx === -1) return prev;
+        return [...prev.slice(0, idx), ...prev.slice(idx + 1)];
+      });
     }
   };
   const createTask = async (input: ExtendedTaskInput) => {
@@ -549,7 +717,11 @@ export default function App() {
       setEditingTaskId(undefined);
       setSelectedId(task.id);
       setPage("detail");
-      applySnapshot(await api<ExtendedSnapshot>("/state"));
+      try {
+        applySnapshot(await api<ExtendedSnapshot>("/state"));
+      } catch {
+        // SSE stream will sync the latest snapshot shortly.
+      }
       setToast({
         message:
           input.mode === "monitor"
@@ -581,91 +753,8 @@ export default function App() {
       })
       .join(", ");
   };
-  const TaskRow = ({ task }: { task: ExtendedBotTask }) => {
-    const handoffCandidate = findPrimaryHandoff(task);
-    const handoffHost = formatHandoffHost(handoffCandidate?.handoff?.url);
-    const showFocusBtn =
-      Boolean(handoffCandidate) &&
-      !handoffCandidate?.simulated &&
-      attention.includes(task.status);
-    return (
-      <div
-        className={`task-row-item ${selectedId === task.id ? "is-selected" : ""}`}
-      >
-        <button
-          className={`task-row ${selectedId === task.id ? "is-selected" : ""}`}
-          onClick={() => openTask(task)}
-        >
-          <MovieTile title={task.input.movieName} small />
-          <div className="task-name">
-            <strong>{task.input.movieName}</strong>
-            <span>
-              {task.input.mode === "monitor"
-                ? "Drop monitor"
-                : "Instant search"}{" "}
-              <b>·</b> {formatDate(task.input.targetDate)} <b>·</b>{" "}
-              {task.input.requiredSeats} seats{" "}
-              {handoffCandidate?.handoff?.selectedSeats?.length ? (
-                <>
-                  <b>·</b>{" "}
-                  {handoffCandidate.handoff.selectedSeats.join(", ")}{" "}
-                </>
-              ) : task.input.targetSeats?.length ? (
-                <>
-                  <b>·</b> {task.input.targetSeats.join(", ")}{" "}
-                </>
-              ) : null}
-              {handoffHost && attention.includes(task.status) && (
-                <>
-                  <b>·</b>{" "}
-                  <em className="gateway-host-tag">{handoffHost}</em>{" "}
-                </>
-              )}
-              {task.input.source === "demo" && <em>DEMO</em>}
-              {task.input.source === "sandbox" && <em>SANDBOX</em>}
-            </span>
-          </div>
-          <Status status={task.status} />
-          <span className="row-checks">
-            {task.checks} check{task.checks === 1 ? "" : "s"}
-          </span>
-          <Icon name="chevron" size={17} />
-        </button>
-        {showFocusBtn && handoffCandidate && (
-          <div className="task-row-handoff-bar">
-            <span className="task-row-handoff-meta">
-              <Icon name="browser" size={13} />
-              <span>
-                Individual payment tab
-                {handoffHost ? (
-                  <>
-                    {" · "}
-                    <strong>{handoffHost}</strong>
-                  </>
-                ) : null}
-              </span>
-            </span>
-            <button
-              type="button"
-              data-testid={`focus-payment-btn-${task.id}`}
-              className="button primary compact"
-              disabled={!!busy}
-              onClick={() =>
-                void action(`/tasks/${task.id}/focus`, {
-                  key: handoffCandidate.key,
-                })
-              }
-            >
-              <Icon name="external" size={12} />
-              {task.status === "awaiting_payment"
-                ? "Focus payment gateway"
-                : "Open payment tab"}
-            </button>
-          </div>
-        )}
-      </div>
-    );
-  };
+  const focusTaskHandoff = (task: ExtendedBotTask, key: string) =>
+    void action(`/tasks/${task.id}/focus`, { key });
   const title =
     page === "cinema"
       ? "Star Cineplex, live."
@@ -812,7 +901,7 @@ export default function App() {
             />
             <button
               className="browser-link"
-              disabled={!!busy || !connected}
+              disabled={isBusy || !connected}
               title={
                 snapshot.browser.connected
                   ? "Open or focus a cinema tab in your connected browser."
@@ -820,7 +909,7 @@ export default function App() {
               }
               onClick={openBrowser}
             >
-              {busy === "/browser/open"
+              {isOpeningBrowser
                 ? "Opening browser…"
                 : snapshot.browser.connected
                   ? "Browser connected"
@@ -845,7 +934,7 @@ export default function App() {
                   : page === "demo-test"
                     ? "INTERACTIVE DROP SANDBOX · LOCAL CINEMA"
                     : page === "overview"
-                      ? new Date(clock).toLocaleDateString("en-GB", {
+                      ? new Date().toLocaleDateString("en-GB", {
                           weekday: "long",
                           day: "numeric",
                           month: "long",
@@ -896,7 +985,6 @@ export default function App() {
               sandbox={sandbox}
               activeTask={sandboxTask}
               connected={connected}
-              clock={clock}
               onSandboxUpdate={setSandbox}
               onRefreshState={async () => {
                 const [state, nextSandbox] = await Promise.all([
@@ -1109,7 +1197,14 @@ export default function App() {
                 ) : taskList.length ? (
                   <div className="task-list">
                     {taskList.map((task) => (
-                      <TaskRow key={task.id} task={task} />
+                      <TaskRow
+                        key={task.id}
+                        task={task}
+                        isSelected={selectedId === task.id}
+                        isBusy={isBusy}
+                        onOpen={openTask}
+                        onFocus={focusTaskHandoff}
+                      />
                     ))}
                   </div>
                 ) : (
@@ -1235,7 +1330,7 @@ export default function App() {
                   {!running.includes(selected.status) && (
                     <button
                       className="button secondary"
-                      disabled={!!busy}
+                      disabled={isBusy}
                       onClick={() => {
                         setEditingTaskId(selected.id);
                         setMissionSeed(selected.input);
@@ -1251,7 +1346,7 @@ export default function App() {
                       <button
                         className="button secondary"
                         disabled={
-                          !!busy ||
+                          isBusy ||
                           selected.status === "selecting" ||
                           selected.status === "scanning"
                         }
@@ -1264,7 +1359,7 @@ export default function App() {
                       </button>
                       <button
                         className="button danger-outline"
-                        disabled={!!busy}
+                        disabled={isBusy}
                         onClick={() =>
                           void action(
                             `/tasks/${selected.id}/stop`,
@@ -1281,7 +1376,7 @@ export default function App() {
                     <>
                       <button
                         className="button secondary"
-                        disabled={!!busy}
+                        disabled={isBusy}
                         onClick={() =>
                           void action(
                             `/tasks/${selected.id}/resume`,
@@ -1296,7 +1391,7 @@ export default function App() {
                       {attention.includes(selected.status) && (
                         <button
                           className="button primary"
-                          disabled={!!busy}
+                          disabled={isBusy}
                           onClick={() =>
                             void action(
                               `/tasks/${selected.id}/complete`,
@@ -1368,14 +1463,10 @@ export default function App() {
                     {selected.nextCheckAt &&
                       running.includes(selected.status) && (
                         <small>
-                          next in{" "}
-                          {Math.max(
-                            0,
-                            Math.ceil(
-                              (Date.parse(selected.nextCheckAt) - clock) / 1000,
-                            ),
-                          )}
-                          s
+                          <CountdownSeconds
+                            targetIso={selected.nextCheckAt}
+                            prefix="next in "
+                          />
                         </small>
                       )}
                   </strong>
@@ -1405,9 +1496,6 @@ export default function App() {
                         : isLiveRefreshing
                           ? "refreshing"
                           : "idle");
-                const heartbeatAgeMs = selected.lastCheckAt
-                  ? Math.max(0, clock - Date.parse(selected.lastCheckAt))
-                  : undefined;
                 return (
                   <section
                     className={`sniper-monitor-panel state-${refreshState}`}
@@ -1467,9 +1555,14 @@ export default function App() {
                           {selected.checks}
                         </strong>
                         <small>
-                          {selected.lastCheckAt
-                            ? `Last ${formatDhakaTime(selected.lastCheckAt)}${heartbeatAgeMs !== undefined && isLiveRefreshing ? ` (${Math.floor(heartbeatAgeMs / 1000)}s ago)` : ""}`
-                            : "Waiting for first check"}
+                          {selected.lastCheckAt ? (
+                            <LastCheckRelative
+                              lastCheckAt={selected.lastCheckAt}
+                              isLiveRefreshing={isLiveRefreshing}
+                            />
+                          ) : (
+                            "Waiting for first check"
+                          )}
                         </small>
                       </div>
                       <div className="sniper-metric">
@@ -1480,9 +1573,14 @@ export default function App() {
                             : "—"}
                         </strong>
                         <small>
-                          {selected.nextCheckAt && isLiveRefreshing
-                            ? `Next tick in ${Math.max(0, Math.ceil((Date.parse(selected.nextCheckAt) - clock) / 1000))}s`
-                            : "Dhaka time"}
+                          {selected.nextCheckAt && isLiveRefreshing ? (
+                            <CountdownSeconds
+                              targetIso={selected.nextCheckAt}
+                              prefix="Next tick in "
+                            />
+                          ) : (
+                            "Dhaka time"
+                          )}
                         </small>
                       </div>
                       <div className="sniper-metric">
@@ -1595,7 +1693,7 @@ export default function App() {
                               type="button"
                               data-testid="focus-payment-gateway-btn"
                               className="button primary compact"
-                              disabled={!!busy}
+                              disabled={isBusy}
                               onClick={() =>
                                 void action(`/tasks/${selected.id}/focus`, {
                                   key: handoffResult.key,
@@ -1727,8 +1825,10 @@ export default function App() {
                             </div>
                           </div>
                           <p className="result-reason">
-                            {result.reasoning[0]?.toUpperCase() +
-                              result.reasoning.slice(1)}
+                            {result.reasoning
+                              ? result.reasoning[0].toUpperCase() +
+                                result.reasoning.slice(1)
+                              : ""}
                           </p>
                           {result.handoff && (
                             <div
@@ -1759,7 +1859,7 @@ export default function App() {
                                 {result.handoff && (
                                   <button
                                     className="button secondary compact"
-                                    disabled={!!busy}
+                                    disabled={isBusy}
                                     onClick={() =>
                                       void action(
                                         `/tasks/${selected.id}/focus`,
@@ -1774,7 +1874,7 @@ export default function App() {
                                 <button
                                   className="button primary compact"
                                   disabled={
-                                    !!busy ||
+                                    isBusy ||
                                     running.includes(selected.status) ||
                                     selected.status === "stopped" ||
                                     selected.status === "completed"
@@ -1863,7 +1963,7 @@ export default function App() {
                   {!running.includes(selected.status) && (
                     <button
                       className="remove-task"
-                      disabled={!!busy}
+                      disabled={isBusy}
                       onClick={() => {
                         void action(
                           `/tasks/${selected.id}/remove`,
@@ -1924,10 +2024,7 @@ export default function App() {
                       checked={sound}
                       onChange={(e) => {
                         setSound(e.target.checked);
-                        localStorage.setItem(
-                          "cinebot:sound",
-                          e.target.checked ? "1" : "0",
-                        );
+                        writeSoundPreference(e.target.checked);
                       }}
                     />
                     <span />

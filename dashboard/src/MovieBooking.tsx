@@ -68,7 +68,15 @@ export default function MovieBooking({
   const minSchedule = toLocalDateTimeInput(new Date());
 
   useEffect(() => {
-    dialog.current?.showModal();
+    const el = dialog.current;
+    if (el && !el.open) {
+      el.showModal();
+    }
+    return () => {
+      if (el?.open) {
+        el.close();
+      }
+    };
   }, []);
 
   const movie =
@@ -183,7 +191,12 @@ export default function MovieBooking({
       setError("The dashboard is disconnected from the local bot service.");
       return;
     }
-    if (!forceMonitor && !fresh) return;
+    if (!forceMonitor && !fresh) {
+      setError(
+        "Live inventory needs a refresh before instant booking. Refresh Live Cineplex or arm a 2s drop monitor below.",
+      );
+      return;
+    }
     const finalTargetSeats = targetSeats.length ? targetSeats : undefined;
     const finalExactSeatsOnly = Boolean(finalTargetSeats && exactSeatsOnly);
     if (
@@ -197,7 +210,9 @@ export default function MovieBooking({
       return;
     }
     const mode: "instant" | "monitor" =
-      forceMonitor || !canBook ? "monitor" : "instant";
+      forceMonitor || !canBook || Boolean(schedule.trim())
+        ? "monitor"
+        : "instant";
     let scheduledAt: string | undefined;
     if (mode === "monitor" && schedule.trim()) {
       scheduledAt = parseLocalDateTimeInput(schedule);
@@ -468,7 +483,7 @@ export default function MovieBooking({
               </small>
             )}
           </section>
-          {(!canBook || !fresh) && (
+          {(!canBook || !fresh || Boolean(schedule.trim())) && (
             <div className="form-row">
               <label className="field">
                 Check every

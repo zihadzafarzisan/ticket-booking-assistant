@@ -7,7 +7,6 @@
  */
 
 import { adapterRegistry } from '../adapters/base-adapter';
-import { StarCineplexAdapter } from '../adapters/star-cineplex/adapter';
 import {
   detectSeatBlocks,
   filterBlocksByRequirement,
@@ -15,9 +14,7 @@ import {
   fulfillRequiredSeats,
   createCompositeSeatBlock,
 } from '../algorithms/seat-block/index';
-import { rankResults, DEFAULT_WEIGHTS } from '../algorithms/ranking/scorer';
-import { Showtime, matchesLocation } from '../types/cinema';
-import { SeatBlock, Seat } from '../types/seat';
+import { matchesLocation } from '../types/cinema';
 import {
   SniperConfig,
   SniperState,
@@ -41,9 +38,10 @@ export class SniperEngine {
   private timerId: any = null;
   private isChecking = false;
   private stateListeners: Array<(state: SniperState) => void> = [];
+  public readonly ready: Promise<void>;
 
   constructor() {
-    this.restoreFromStorage().catch(err => {
+    this.ready = this.restoreFromStorage().catch(err => {
       console.warn('[SniperEngine] Storage restore failed:', err);
     });
   }
@@ -260,10 +258,35 @@ export class SniperEngine {
    * Immediate manual check triggered by user
    */
   public async checkNow(): Promise<SniperCheckResult> {
+    await this.ready;
     if (!this.state.config) {
       return { found: false, error: 'No active sniper configuration' };
     }
-    return this.performCheck();
+    if (this.isChecking) {
+      return { found: false, error: 'A check is already in progress' };
+    }
+    this.isChecking = true;
+    this.state.refreshCount++;
+    this.state.lastCheckTime = Date.now();
+    try {
+      const result = await this.performCheck();
+      if (result.found && result.showtime && result.seatBlock) {
+        await this.handleSeatFound(result);
+        return result;
+      }
+      this.addLog(
+        `[Manual Check #${this.state.refreshCount}] ${result.error || `Target date ${this.state.config.targetDate} not yet opened.`}`,
+        result.error ? 'warning' : 'info'
+      );
+      return result;
+    } catch (err) {
+      const msg = (err as Error).message || 'Manual check failed';
+      this.addLog(`Manual check error: ${msg}`, 'error');
+      return { found: false, error: msg };
+    } finally {
+      this.isChecking = false;
+      this.notifyStateChange();
+    }
   }
 
   /**
@@ -481,25 +504,42 @@ export class SniperEngine {
     );
 
     // Open or focus the booking window
-    if (bookingUrl && typeof chrome !== 'undefined' && chrome.tabs) {
+    const hasTabsApi = Boolean(bookingUrl && typeof chrome !== 'undefined' && chrome.tabs);
+    let tabOpened = !hasTabsApi;
+    if (hasTabsApi && bookingUrl) {
       try {
-        let tab: chrome.tabs.Tab;
+        let tab: chrome.tabs.Tab | undefined;
         if (this.state.targetTabId) {
-          tab = await chrome.tabs.update(this.state.targetTabId, {
-            url: bookingUrl,
-            active: true,
-          });
-        } else {
+          try {
+            tab = await chrome.tabs.update(this.state.targetTabId, {
+              url: bookingUrl,
+              active: true,
+            });
+          } catch {
+            // Monitored tab was closed; fall back to opening a new booking tab.
+            this.state.targetTabId = undefined;
+          }
+        }
+        if (!tab) {
           tab = await chrome.tabs.create({ url: bookingUrl, active: true });
           this.state.targetTabId = tab.id;
         }
 
-        const tabId = tab.id;
+        const tabId = tab?.id;
         if (tabId) {
+          tabOpened = true;
           // Listen for tab load completion to trigger content script seat selection
+          let settled = false;
+          const cleanup = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(cleanupTimer);
+            chrome.tabs.onUpdated.removeListener(onUpdatedListener);
+            chrome.tabs.onRemoved?.removeListener(onRemovedListener);
+          };
           const onUpdatedListener = (updatedId: number, info: chrome.tabs.TabChangeInfo) => {
             if (updatedId === tabId && info.status === 'complete') {
-              chrome.tabs.onUpdated.removeListener(onUpdatedListener);
+              cleanup();
               setTimeout(() => {
                 chrome.tabs.sendMessage(tabId, {
                   type: 'SELECT_AND_RESERVE',
@@ -513,15 +553,29 @@ export class SniperEngine {
               }, 1000);
             }
           };
+          const onRemovedListener = (removedId: number) => {
+            if (removedId === tabId) cleanup();
+          };
+          const cleanupTimer = setTimeout(cleanup, 30000);
           chrome.tabs.onUpdated.addListener(onUpdatedListener);
+          chrome.tabs.onRemoved?.addListener(onRemovedListener);
         }
       } catch (tabErr) {
         console.warn('[SniperEngine] Tab navigation error:', tabErr);
+        this.state.errorMessage = (tabErr as Error).message || 'Could not open booking tab.';
       }
     }
 
-    this.state.status = 'booked';
-    this.addLog(`✅ Seats reserved & navigated to checkout. Complete payment on screen.`, 'success');
+    if (tabOpened) {
+      this.state.status = 'booked';
+      this.addLog(`✅ Seats reserved & navigated to checkout. Complete payment on screen.`, 'success');
+    } else {
+      this.state.status = 'error';
+      this.addLog(
+        `⚠️ Seats found (${seatLabels.join(', ')}), but failed to open booking tab: ${this.state.errorMessage || 'unknown error'}`,
+        'error'
+      );
+    }
     this.notifyStateChange();
   }
 

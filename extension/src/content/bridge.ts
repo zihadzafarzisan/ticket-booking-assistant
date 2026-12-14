@@ -17,7 +17,18 @@ checkForPendingReservation();
 checkSniperStateAndRenderHud();
 
 // Listen for runtime commands from the extension
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (
+    chrome.runtime?.id &&
+    sender?.id &&
+    sender.id !== chrome.runtime.id
+  ) {
+    return false;
+  }
+  if (!message || typeof message !== 'object' || typeof message.type !== 'string') {
+    sendResponse({ error: 'Invalid message format' });
+    return false;
+  }
   const { type, payload } = message;
 
   switch (type) {
@@ -65,7 +76,10 @@ async function checkForPendingReservation() {
       const updatedMap = { ...data.pendingReservations };
       delete updatedMap[currentShowId];
       await chrome.storage.local.set({ pendingReservations: updatedMap });
-    } else if (data.pendingReservation) {
+    } else if (
+      data.pendingReservation &&
+      (!currentShowId || data.pendingReservation.showId === currentShowId)
+    ) {
       targetReservation = data.pendingReservation;
       await chrome.storage.local.remove('pendingReservation');
     }
@@ -335,6 +349,13 @@ function waitForSeatElements(timeoutMs = 12000): Promise<void> {
   });
 }
 
+function escapeCssAttr(value: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(value);
+  }
+  return value.replace(/(["\\\]])/g, '\\$1');
+}
+
 /**
  * Find seat element in DOM matching label (e.g. "L01", "L1", "K4")
  */
@@ -350,23 +371,32 @@ function findSeatElement(label: string): HTMLElement | null {
   const dashedLabel = rowLetter && numVal !== null ? `${rowLetter}-${numVal}` : cleanLabel;
   const dashedPaddedLabel = rowLetter && numVal !== null ? `${rowLetter}-${String(numVal).padStart(2, '0')}` : cleanLabel;
 
+  const escClean = escapeCssAttr(cleanLabel);
+  const escStripped = escapeCssAttr(strippedNumber);
+  const escPadded = escapeCssAttr(paddedNumber);
+  const escRow = escapeCssAttr(rowLetter);
+
   // 1. Direct attribute match (Ki Chole / Star Cineplex uses data-seat-id, data-seat-label, id)
   const selectors = [
-    `[data-seat-id="${cleanLabel}"]`,
-    `[data-seat-id="${strippedNumber}"]`,
-    `[data-seat-id="${paddedNumber}"]`,
-    `[data-seat-label="${cleanLabel}"]`,
-    `[data-seat-label="${strippedNumber}"]`,
-    `[data-seat-label="${paddedNumber}"]`,
-    `[id="${cleanLabel}"]`,
-    `[id="${strippedNumber}"]`,
-    `[id="${paddedNumber}"]`,
-    `[data-testid*="${cleanLabel}"]`,
-    `[data-testid*="${strippedNumber}"]`,
+    `[data-seat-id="${escClean}"]`,
+    `[data-seat-id="${escStripped}"]`,
+    `[data-seat-id="${escPadded}"]`,
+    `[data-seat-label="${escClean}"]`,
+    `[data-seat-label="${escStripped}"]`,
+    `[data-seat-label="${escPadded}"]`,
+    `[id="${escClean}"]`,
+    `[id="${escStripped}"]`,
+    `[id="${escPadded}"]`,
+    `[data-testid*="${escClean}"]`,
+    `[data-testid*="${escStripped}"]`,
   ];
   for (const sel of selectors) {
-    const el = document.querySelector<HTMLElement>(sel);
-    if (el) return el;
+    try {
+      const el = document.querySelector<HTMLElement>(sel);
+      if (el) return el;
+    } catch {
+      // Ignore invalid selector edge cases
+    }
   }
 
   // 2. Ki Chole aria-label matching: e.g. "Row L seat L01", "Row L seat 1", "Row L seat 01"
@@ -388,10 +418,14 @@ function findSeatElement(label: string): HTMLElement | null {
   }
 
   // 3. Fallback: aria-label contains cleanLabel, strippedNumber, or paddedNumber
-  const byAria = document.querySelector<HTMLElement>(
-    `[aria-label*="${cleanLabel}"], [aria-label*="${strippedNumber}"], [aria-label*="${paddedNumber}"]`
-  );
-  if (byAria) return byAria;
+  try {
+    const byAria = document.querySelector<HTMLElement>(
+      `[aria-label*="${escClean}"], [aria-label*="${escStripped}"], [aria-label*="${escPadded}"]`
+    );
+    if (byAria) return byAria;
+  } catch {
+    // Ignore invalid selector edge cases
+  }
 
   // 4. By inner text
   const candidates = Array.from(document.querySelectorAll<HTMLElement>('[role="gridcell"], button, div[role="button"], svg text, span'));
@@ -405,7 +439,7 @@ function findSeatElement(label: string): HTMLElement | null {
       text === spacedPaddedLabel ||
       text === dashedLabel ||
       text === dashedPaddedLabel ||
-      (numVal !== null && text === String(numVal) && b.closest(`[data-row="${rowLetter}"], [aria-label*="ROW ${rowLetter}"]`))
+      (numVal !== null && text === String(numVal) && b.closest(`[data-row="${escRow}"], [aria-label*="ROW ${escRow}"]`))
     ) {
       return b;
     }
@@ -601,8 +635,122 @@ function ensureKeepAlive(isActive: boolean) {
   }
 }
 
+interface SniperHudNodes {
+  root: HTMLDivElement;
+  titleWrap: HTMLDivElement;
+  dot: HTMLSpanElement;
+  titleText: HTMLSpanElement;
+  stopBtn: HTMLButtonElement;
+  movieVal: HTMLElement;
+  dateVal: HTMLElement;
+  seatsVal: HTMLElement;
+  refreshVal: HTMLElement;
+  footer: HTMLDivElement;
+}
+
+let sniperHudNodes: SniperHudNodes | null = null;
+
+function ensureSniperHudNodes(): SniperHudNodes {
+  if (sniperHudNodes && document.body.contains(sniperHudNodes.root)) {
+    return sniperHudNodes;
+  }
+
+  const existing = document.getElementById('movie-assistant-sniper-hud');
+  if (existing) existing.remove();
+
+  const root = document.createElement('div');
+  root.id = 'movie-assistant-sniper-hud';
+  root.style.cssText = `
+    position: fixed;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 9999999;
+    background: #0c0a09;
+    color: #fafaf9;
+    border: 1px solid #dc2626;
+    border-radius: 10px;
+    padding: 10px 16px;
+    box-shadow: 0 12px 30px rgba(0,0,0,0.6);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    min-width: 320px;
+    max-width: 480px;
+    font-size: 12px;
+    line-height: 1.4;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: all 0.2s ease;
+  `;
+
+  const header = document.createElement('div');
+  header.style.cssText =
+    'display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #292524; padding-bottom: 6px;';
+
+  const titleWrap = document.createElement('div');
+  titleWrap.style.cssText = 'display: flex; align-items: center; gap: 6px; font-weight: 700;';
+
+  const dot = document.createElement('span');
+  dot.style.cssText = 'display: inline-block; width: 8px; height: 8px; border-radius: 50%;';
+
+  const titleText = document.createElement('span');
+  titleWrap.append(dot, titleText);
+
+  const stopBtn = document.createElement('button');
+  stopBtn.id = 'movie-assistant-stop-sniper-btn';
+  stopBtn.type = 'button';
+  stopBtn.style.cssText =
+    'background: none; border: 1px solid #44403c; border-radius: 4px; color: #a8a29e; font-size: 11px; padding: 2px 6px; cursor: pointer;';
+  stopBtn.addEventListener('click', () => {
+    chrome.runtime.sendMessage({ type: 'STOP_SNIPER', reason: 'User closed from page HUD' }, () => {
+      removeSniperHud();
+    });
+  });
+
+  header.append(titleWrap, stopBtn);
+
+  const grid = document.createElement('div');
+  grid.style.cssText =
+    'display: grid; grid-template-columns: 1fr 1fr; gap: 4px; font-size: 11px; color: #d6d3d1;';
+
+  const makeRow = (prefix: string, highlightColor?: string) => {
+    const cell = document.createElement('div');
+    cell.append(document.createTextNode(prefix));
+    const strong = document.createElement('strong');
+    if (highlightColor) strong.style.color = highlightColor;
+    cell.append(strong);
+    grid.append(cell);
+    return strong;
+  };
+
+  const movieVal = makeRow('🎬 ');
+  const dateVal = makeRow('📅 Target: ', '#ef4444');
+  const seatsVal = makeRow('💺 Required: ');
+  const refreshVal = makeRow('🔄 Refreshes: ');
+
+  const footer = document.createElement('div');
+  footer.style.cssText = 'font-size: 11px; margin-top: 2px;';
+
+  root.append(header, grid, footer);
+  document.body.appendChild(root);
+
+  sniperHudNodes = {
+    root,
+    titleWrap,
+    dot,
+    titleText,
+    stopBtn,
+    movieVal,
+    dateVal,
+    seatsVal,
+    refreshVal,
+    footer,
+  };
+  return sniperHudNodes;
+}
+
 /**
- * Render or update in-page floating status HUD for the Sniper
+ * Render or update in-page floating status HUD for the Sniper using safe DOM APIs
  */
 function renderOrUpdateSniperHud(state: any) {
   if (!state || !state.config || (!state.config.active && state.status !== 'booked')) {
@@ -613,78 +761,43 @@ function renderOrUpdateSniperHud(state: any) {
   ensureKeepAlive(state.config.active);
 
   const { config, status, refreshCount = 0, bookedSeats } = state;
-
-  let hud = document.getElementById('movie-assistant-sniper-hud');
-  if (!hud) {
-    hud = document.createElement('div');
-    hud.id = 'movie-assistant-sniper-hud';
-    hud.style.cssText = `
-      position: fixed;
-      top: 14px;
-      left: 50%;
-      transform: translateX(-50%);
-      z-index: 9999999;
-      background: #0c0a09;
-      color: #fafaf9;
-      border: 1px solid #dc2626;
-      border-radius: 10px;
-      padding: 10px 16px;
-      box-shadow: 0 12px 30px rgba(0,0,0,0.6);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      min-width: 320px;
-      max-width: 480px;
-      font-size: 12px;
-      line-height: 1.4;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      transition: all 0.2s ease;
-    `;
-    document.body.appendChild(hud);
-  }
+  const nodes = ensureSniperHudNodes();
 
   const isBooked = status === 'booked';
   const isWaiting = status === 'waiting_schedule';
+  const accent = isBooked ? '#22c55e' : '#ef4444';
 
-  hud.innerHTML = `
-    <div style="display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #292524; padding-bottom: 6px;">
-      <div style="display: flex; align-items: center; gap: 6px; font-weight: 700; color: ${isBooked ? '#22c55e' : '#ef4444'};">
-        <span style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: ${isBooked ? '#22c55e' : '#ef4444'};"></span>
-        <span>${isBooked ? '🎉 Seats Secured!' : isWaiting ? '⏳ Sniper Scheduled' : '🎯 Seat Drop Sniper Active'}</span>
-      </div>
-      <button id="movie-assistant-stop-sniper-btn" style="background: none; border: 1px solid #44403c; border-radius: 4px; color: #a8a29e; font-size: 11px; padding: 2px 6px; cursor: pointer;">
-        ${isBooked ? 'Close ✖' : 'Stop Sniper ✖'}
-      </button>
-    </div>
-    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 4px; font-size: 11px; color: #d6d3d1;">
-      <div>🎬 <strong>${config.movieName}</strong></div>
-      <div>📅 Target: <strong style="color: #ef4444;">${config.targetDate}</strong></div>
-      <div>💺 Required: <strong>${config.requiredSeats} seats</strong></div>
-      <div>🔄 Refreshes: <strong>${refreshCount}</strong></div>
-    </div>
-    <div style="font-size: 11px; color: ${isBooked ? '#86efac' : '#a8a29e'}; margin-top: 2px;">
-      ${
-        isBooked
-          ? `Selected continuous seats: <strong>${(bookedSeats || []).join(', ')}</strong>. Ready for payment!`
-          : isWaiting
-          ? 'Waiting for scheduled drop countdown...'
-          : `Auto-refreshing & scanning for newly opened seats every ${config.intervalSeconds}s...`
-      }
-    </div>
-  `;
+  nodes.titleWrap.style.color = accent;
+  nodes.dot.style.background = accent;
+  nodes.titleText.textContent = isBooked
+    ? '🎉 Seats Secured!'
+    : isWaiting
+    ? '⏳ Sniper Scheduled'
+    : '🎯 Seat Drop Sniper Active';
+  nodes.stopBtn.textContent = isBooked ? 'Close ✖' : 'Stop Sniper ✖';
 
-  const stopBtn = hud.querySelector('#movie-assistant-stop-sniper-btn');
-  if (stopBtn) {
-    stopBtn.addEventListener('click', () => {
-      chrome.runtime.sendMessage({ type: 'STOP_SNIPER', reason: 'User closed from page HUD' }, () => {
-        removeSniperHud();
-      });
-    });
+  nodes.movieVal.textContent = String(config.movieName ?? '');
+  nodes.dateVal.textContent = String(config.targetDate ?? '');
+  nodes.seatsVal.textContent = `${Number(config.requiredSeats) || 0} seats`;
+  nodes.refreshVal.textContent = String(Number(refreshCount) || 0);
+
+  nodes.footer.style.color = isBooked ? '#86efac' : '#a8a29e';
+  nodes.footer.textContent = '';
+  if (isBooked) {
+    nodes.footer.append(document.createTextNode('Selected continuous seats: '));
+    const seatsStrong = document.createElement('strong');
+    seatsStrong.textContent = Array.isArray(bookedSeats) ? bookedSeats.join(', ') : '';
+    nodes.footer.append(seatsStrong, document.createTextNode('. Ready for payment!'));
+  } else if (isWaiting) {
+    nodes.footer.textContent = 'Waiting for scheduled drop countdown...';
+  } else {
+    nodes.footer.textContent = `Auto-refreshing & scanning for newly opened seats every ${Number(config.intervalSeconds) || 2}s...`;
   }
 }
 
 function removeSniperHud() {
   ensureKeepAlive(false);
+  sniperHudNodes = null;
   const hud = document.getElementById('movie-assistant-sniper-hud');
   if (hud) {
     hud.remove();

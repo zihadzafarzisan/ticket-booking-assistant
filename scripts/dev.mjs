@@ -1,19 +1,21 @@
 import { build, createServer } from "vite";
-import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 process.env.BOT_EMBEDDED = "1";
 await build({
-  configFile: resolve("bot/vite.config.ts"),
+  configFile: resolve(root, "bot/vite.config.ts"),
   logLevel: "warn",
 });
 const vite = await createServer({
-  configFile: resolve("dashboard/vite.config.ts"),
+  configFile: resolve(root, "dashboard/vite.config.ts"),
   server: { middlewareMode: true },
   appType: "spa",
 });
 try {
   const { startBot } = await import(
-    pathToFileURL(resolve("bot/dist/index.js")).href
+    pathToFileURL(resolve(root, "bot/dist/index.js")).href
   );
   const bot = await startBot({
     devHandler: (req, res) =>
@@ -27,12 +29,25 @@ try {
     process.once(signal, async () => {
       if (closing) return;
       closing = true;
-      await bot.close();
-      await vite.close();
-      process.exit(0);
+      try {
+        await bot.close();
+      } catch (err) {
+        console.error("Failed to close bot cleanly:", err);
+      } finally {
+        try {
+          await vite.close();
+        } catch (err) {
+          console.error("Failed to close Vite cleanly:", err);
+        }
+        process.exit(0);
+      }
     });
 } catch (error) {
   console.error(error);
-  await vite.close();
+  try {
+    await vite.close();
+  } catch {
+    // Ignore close errors during startup failure cleanup
+  }
   process.exitCode = 1;
 }

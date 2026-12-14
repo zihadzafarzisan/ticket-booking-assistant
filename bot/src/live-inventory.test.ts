@@ -374,4 +374,36 @@ describe("live Star Cineplex inventory", () => {
       }),
     ).toBeUndefined();
   });
+
+  it("skips individual malformed shows with warnings and promotes IMAX 3D hall format", async () => {
+    const fixture = inventoryFixture();
+    // Inject one malformed show missing hallId and one 3D show in an IMAX hall
+    fixture.shows.push({
+      ...fixture.shows[0],
+      id: "show-malformed",
+      hallId: "",
+    });
+    fixture.shows[0].format = "3D";
+    const inventory = new LiveInventoryService(
+      async (url, signal) => {
+        if (url.includes(`/seat-maps/${fixture.shows[0].seatMapId}`)) {
+          return {
+            hallId: fixture.shows[0].hallId,
+            name: "IMAX Hall Seat Map",
+          };
+        }
+        return fixture.fetcher(url, signal);
+      },
+      { now: () => now },
+    );
+    await inventory.refresh();
+    const data = inventory.snapshot();
+    expect(data.status).toBe("live");
+    expect(data.shows.some((s) => s.id === "show-open")).toBe(true);
+    expect(data.shows.some((s) => s.id === "show-malformed")).toBe(false);
+    expect(data.warnings.some((w) => w.includes("Skipped 1 show"))).toBe(true);
+    expect(data.shows.find((s) => s.id === "show-open")?.screenType).toBe(
+      "imax",
+    );
+  });
 });

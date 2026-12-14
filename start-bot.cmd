@@ -14,14 +14,43 @@ if "%~1"=="" goto args_done
 if /I "%~1"=="--rebuild" set "REBUILD=1"
 if /I "%~1"=="--no-browser" set "OPEN_BROWSER=0"
 if /I "%~1"=="--port" (
-  if not "%~2"=="" (
-    set "PORT=%~2"
-    shift
+  if "%~2"=="" (
+    echo [ERROR] --port requires a numeric port between 1 and 65535.
+    exit /b 1
   )
+  set "PORT=%~2"
+  shift
 )
 shift
 goto parse_args
 :args_done
+
+set "NON_DIGIT="
+for /f "delims=0123456789" %%A in ("%PORT%") do set "NON_DIGIT=%%A"
+if defined NON_DIGIT (
+  echo [ERROR] Invalid port "%PORT%". Enter a numeric port between 1 and 65535.
+  exit /b 1
+)
+if "%PORT%"=="" (
+  echo [ERROR] Port cannot be empty.
+  exit /b 1
+)
+if "%PORT:~0,1%"=="0" (
+  echo [ERROR] Invalid port "%PORT%". Enter a numeric port between 1 and 65535.
+  exit /b 1
+)
+if "%PORT:~5,1%" NEQ "" (
+  echo [ERROR] Invalid port "%PORT%". Enter a numeric port between 1 and 65535.
+  exit /b 1
+)
+if %PORT% LSS 1 (
+  echo [ERROR] Invalid port "%PORT%". Enter a numeric port between 1 and 65535.
+  exit /b 1
+)
+if %PORT% GTR 65535 (
+  echo [ERROR] Invalid port "%PORT%". Enter a numeric port between 1 and 65535.
+  exit /b 1
+)
 
 set "BOT_PORT=%PORT%"
 set "DASHBOARD_URL=http://127.0.0.1:%PORT%"
@@ -49,7 +78,7 @@ if not exist "node_modules" (
 )
 
 rem Check if Cinebot is already running on this port
-powershell -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri '%DASHBOARD_URL%/api/state' -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>&1
+powershell -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -Uri ($env:DASHBOARD_URL + '/api/state') -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>&1
 if not errorlevel 1 (
   echo [INFO] Cinebot is already running at %DASHBOARD_URL%
   if "%OPEN_BROWSER%"=="1" (
@@ -84,7 +113,7 @@ echo [INFO] Press Ctrl+C in this window to stop the bot cleanly.
 echo.
 
 if "%OPEN_BROWSER%"=="1" (
-  start "" /B powershell -NoProfile -WindowStyle Hidden -Command "$u='%DASHBOARD_URL%'; for($i=0;$i -lt 40;$i++){ try { $r=Invoke-WebRequest -UseBasicParsing -Uri ($u + '/api/state') -TimeoutSec 1; if($r.StatusCode -eq 200){ Start-Process $u; break } } catch {}; Start-Sleep -Milliseconds 300 }"
+  start "" /B powershell -NoProfile -WindowStyle Hidden -Command "$u=$env:DASHBOARD_URL; for($i=0;$i -lt 40;$i++){ try { $r=Invoke-WebRequest -UseBasicParsing -Uri ($u + '/api/state') -TimeoutSec 1; if($r.StatusCode -eq 200){ Start-Process $u; break } } catch {}; Start-Sleep -Milliseconds 300 }"
 )
 
 node "bot\dist\index.js"

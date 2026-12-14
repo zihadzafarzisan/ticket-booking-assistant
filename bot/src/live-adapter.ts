@@ -46,7 +46,8 @@ export class LiveStarCineplexAdapter extends StarCineplexAdapter {
     );
   }
   async explainEmptyResult(input: TaskInput, signal?: AbortSignal) {
-    const live = await this.inventory.fresh(undefined, signal);
+    // Reuse the snapshot just fetched by search() instead of triggering a duplicate upstream fetch.
+    const live = await this.inventory.fresh(5_000, signal);
     return explainMovieAvailability(
       live.movies,
       live.shows,

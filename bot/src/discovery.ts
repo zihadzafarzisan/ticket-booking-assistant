@@ -140,6 +140,7 @@ export class DiscoveryService {
     const candidates: Candidate[] = rankResults(rawPairs, undefined, {
       preferredTimes: input.preferredTimes,
       allowedRows: input.allowedRows,
+      allowRowFallback: input.allowRowFallback !== false,
       preferredLocationIds: input.locationIds,
     }).map((result) => ({
       ...result,
@@ -156,16 +157,9 @@ export class DiscoveryService {
         const aExact = a.seatBlock.id.startsWith("exact-") ? 1 : 0;
         const bExact = b.seatBlock.id.startsWith("exact-") ? 1 : 0;
         if (aExact !== bExact) return bExact - aExact;
-        if (
-          input.rowPreference === "front" &&
-          a.seatBlock.row !== b.seatBlock.row
-        )
-          return a.seatBlock.row.localeCompare(b.seatBlock.row);
-        if (
-          input.rowPreference === "back" &&
-          a.seatBlock.row !== b.seatBlock.row
-        )
-          return b.seatBlock.row.localeCompare(a.seatBlock.row);
+        const rowDiff = rowToOrder(a.seatBlock.row) - rowToOrder(b.seatBlock.row);
+        if (input.rowPreference === "front" && rowDiff !== 0) return rowDiff;
+        if (input.rowPreference === "back" && rowDiff !== 0) return -rowDiff;
         return b.overallScore - a.overallScore;
       })
       .slice(0, 150);
@@ -264,7 +258,7 @@ export class DiscoveryService {
       const batch = await Promise.all(
         queue.slice(index, index + 4).map(async (showtime) => {
           signal.throwIfAborted();
-          const map = await adapter.getSeatMap(showtime);
+          const map = await adapter.getSeatMap(showtime, signal);
           signal.throwIfAborted();
           const blocks = eligibleBlocks(map, input);
           return blocks.map((seatBlock) => ({ showtime, seatBlock }));
@@ -276,6 +270,7 @@ export class DiscoveryService {
     const candidates: Candidate[] = rankResults(rawPairs, undefined, {
       preferredTimes: input.preferredTimes,
       allowedRows: input.allowedRows,
+      allowRowFallback: input.allowRowFallback !== false,
       preferredLocationIds: input.locationIds,
     }).map((result) => ({
       ...result,
@@ -292,16 +287,9 @@ export class DiscoveryService {
         const aExact = a.seatBlock.id.startsWith("exact-") ? 1 : 0;
         const bExact = b.seatBlock.id.startsWith("exact-") ? 1 : 0;
         if (aExact !== bExact) return bExact - aExact;
-        if (
-          input.rowPreference === "front" &&
-          a.seatBlock.row !== b.seatBlock.row
-        )
-          return a.seatBlock.row.localeCompare(b.seatBlock.row);
-        if (
-          input.rowPreference === "back" &&
-          a.seatBlock.row !== b.seatBlock.row
-        )
-          return b.seatBlock.row.localeCompare(a.seatBlock.row);
+        const rowDiff = rowToOrder(a.seatBlock.row) - rowToOrder(b.seatBlock.row);
+        if (input.rowPreference === "front" && rowDiff !== 0) return rowDiff;
+        if (input.rowPreference === "back" && rowDiff !== 0) return -rowDiff;
         return b.overallScore - a.overallScore;
       })
       .slice(0, 150);
@@ -398,9 +386,15 @@ function detectEligibleForRows(
       sufficient = [createCompositeSeatBlock(seats, input.requiredSeats)];
   }
   if (input.rowPreference === "front")
-    sufficient.sort((a, b) => a.row.localeCompare(b.row));
+    sufficient.sort(
+      (a, b) =>
+        rowToOrder(a.row) - rowToOrder(b.row) || b.centerScore - a.centerScore,
+    );
   else if (input.rowPreference === "back")
-    sufficient.sort((a, b) => b.row.localeCompare(a.row));
+    sufficient.sort(
+      (a, b) =>
+        rowToOrder(b.row) - rowToOrder(a.row) || b.centerScore - a.centerScore,
+    );
   else
     sufficient.sort(
       (a, b) =>

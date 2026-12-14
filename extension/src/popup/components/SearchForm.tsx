@@ -12,6 +12,7 @@ interface SearchFormProps {
   onSubmit: (params: {
     movie: string;
     seats: number;
+    targetDate?: string;
     preferredTimes?: TimeSlot[];
     allowedRows?: string[];
     preferredLocationIds?: string[];
@@ -76,6 +77,7 @@ export function SearchForm({
     onSubmit({
       movie: movie.trim(),
       seats,
+      targetDate: date || undefined,
       preferredTimes: preferredTimes.length > 0 ? preferredTimes : undefined,
       allowedRows: allowedRows.length > 0 ? allowedRows : DEFAULT_ALLOWED_ROWS,
       preferredLocationIds: preferredLocationIds.length > 0 ? preferredLocationIds : undefined,
@@ -108,6 +110,7 @@ export function SearchForm({
                   onSubmit({
                     movie: title,
                     seats,
+                    targetDate: date || undefined,
                     preferredTimes: preferredTimes.length > 0 ? preferredTimes : undefined,
                     allowedRows: allowedRows.length > 0 ? allowedRows : DEFAULT_ALLOWED_ROWS,
                     preferredLocationIds: preferredLocationIds.length > 0 ? preferredLocationIds : undefined,

@@ -1030,4 +1030,102 @@ describe("1s drop sniper, exact seats, live page refresh and telemetry", () => {
     expect(after.results[0].seatBlock.seats).toEqual([]);
     expect(JSON.stringify(after.results)).not.toContain("SEAT1");
   });
+
+  it("prevents stop() from being overwritten back to selecting, isolates throwing listeners, deduplicates error logs, and rejects duplicate handoff seats", async () => {
+    const root = resolve(".bot-test-data");
+    await mkdir(root, { recursive: true });
+    const directory = await mkdtemp(resolve(root, "race-stop-"));
+    roots.push(directory);
+    const store = new TaskStore(resolve(directory, "tasks.json"));
+
+    let releaseMidPersist!: () => void;
+    let holdNextSave = false;
+    const origSave = store.save.bind(store);
+    vi.spyOn(store, "save").mockImplementation((tasks) => {
+      if (holdNextSave && tasks.some((t) => t.status === "awaiting_user")) {
+        holdNextSave = false;
+        return new Promise<void>((res) => {
+          releaseMidPersist = () => {
+            void origSave(tasks).then(res);
+          };
+        });
+      }
+      return origSave(tasks);
+    });
+
+    const reserve = vi.fn(async () => ({
+      status: "awaiting_payment" as const,
+      message: "Dup seats",
+      url: "https://kichole.com/checkout",
+      selectedSeats: ["E5", "E5"],
+    }));
+    const browser: BrowserPort = {
+      status: () => ({ connected: true, pages: 1, headless: true }),
+      openSession: vi.fn(async () => {}),
+      reserve,
+      cancel: vi.fn(async () => {}),
+      focus: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+    };
+    let shouldFail = false;
+    const runner = new BotRunner(
+      store,
+      {
+        search: vi.fn(async () => {
+          if (shouldFail) throw new Error("fetch failed");
+          return [candidate()];
+        }),
+      },
+      browser,
+    );
+    runners.push(runner);
+    await runner.init();
+
+    // A throwing subscriber must not break emit or crash runner.check()
+    const goodListener = vi.fn();
+    runner.subscribe(() => {
+      throw new Error("broken SSE listener");
+    });
+    runner.subscribe(goodListener);
+
+    const task = await runner.create(
+      input({ mode: "instant", autoReserve: true }),
+    );
+    holdNextSave = true;
+    const checking = runner.check(task.id);
+    await vi.waitFor(() => expect(releaseMidPersist).toBeDefined());
+
+    // Stop while check() is awaiting persist() right before reserveResults()
+    const stopping = runner.stop(task.id);
+    releaseMidPersist();
+    await Promise.all([checking, stopping]);
+
+    expect(runner.get(task.id).status).toBe("stopped");
+    expect(reserve).not.toHaveBeenCalled();
+    expect(goodListener).toHaveBeenCalled();
+
+    // Duplicate handoff seats ["E5", "E5"] for requiredSeats: 2 must downgrade to awaiting_user
+    const dupTask = await runner.create(
+      input({ mode: "instant", autoReserve: true, requiredSeats: 2 }),
+    );
+    await runner.check(dupTask.id);
+    expect(runner.get(dupTask.id).status).toBe("awaiting_user");
+    expect(runner.get(dupTask.id).results[0]?.handoff?.message).toContain(
+      "unique verified seat",
+    );
+
+    // Consecutive identical error logs deduplicate instead of flooding the log ring buffer
+    shouldFail = true;
+    const monitorTask = await runner.create(
+      input({ mode: "monitor", intervalSeconds: 10 }),
+    );
+    await runner.check(monitorTask.id);
+    await runner.check(monitorTask.id);
+    await runner.check(monitorTask.id);
+    const errLogs = runner
+      .get(monitorTask.id)
+      .logs.filter((l) => l.level === "error");
+    expect(errLogs).toHaveLength(1);
+    expect(errLogs[0].message).toContain("fetch failed (×3)");
+  });
 });

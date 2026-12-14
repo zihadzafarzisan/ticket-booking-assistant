@@ -5,17 +5,24 @@ export default async function setup() {
   process.env.BOT_EMBEDDED = "1";
   process.env.BOT_HEADLESS = "1";
   process.env.BOT_NO_NOTIFY = "1";
-  const { startBot } = await import("../../bot/dist/index.js");
+  const distEntry: string = "../../bot/dist/index.js";
+  const { startBot } = (await import(
+    distEntry
+  )) as typeof import("../../bot/src/index");
   const tomorrow = new Date(Date.now() + 30 * 3600_000)
     .toISOString()
     .slice(0, 10);
   const fixture = inventoryFixture(tomorrow);
   const unannounced = {
-    ...fixture.movies[0],
     id: "movie-unannounced",
     title: { en: "Unannounced Film" },
     isNowShowing: true,
     isUpcoming: false,
+    organizerOrgId: fixture.movies[0].organizerOrgId,
+    formats: ["2D", "3D"],
+    duration: 140,
+    language: "en",
+    genres: ["Drama"],
   };
   Object.assign(unannounced, { localReleaseDate: "2099-12-18" });
   fixture.movies.push(unannounced);

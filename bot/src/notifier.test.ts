@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import {
   BotNotifier,
@@ -336,5 +336,85 @@ describe("BotNotifier", () => {
       await new Promise<void>((done) => server.close(() => done()));
       await runner.shutdown();
     }
+  });
+
+  it("blocks IPv6 loopback/private/mapped SSRF targets, sets redirect:error, encrypts secrets, and redacts Telegram tokens in errors", async () => {
+    for (const blocked of [
+      "https://[::1]/hook",
+      "https://127.0.0.2/hook",
+      "https://[::ffff:127.0.0.1]/hook",
+      "https://[fe80::1]/hook",
+      "https://[fc00::1]/hook",
+      "https://100.64.0.1/hook",
+      "https://169.254.0.1/hook",
+      "https://sub.localhost/hook",
+    ]) {
+      expect(() => validateWebhookUrl(blocked), blocked).toThrow(/public HTTPS/i);
+    }
+
+    await mkdir(resolve(".bot-test-data"), { recursive: true });
+    const dir = await mkdtemp(resolve(".bot-test-data", "notifier-sec-"));
+    tempDirs.push(dir);
+    const file = resolve(dir, "notifier.json");
+
+    const vault = new Map<string, string>();
+    const protector = {
+      protect: async (val: string) => {
+        vault.set("enc-1", val);
+        return "enc-1";
+      },
+      unprotect: async (key: string) => vault.get(key)!,
+    };
+    const fetchCalls: Array<{ url: string; init?: RequestInit }> = [];
+    const notifier = new BotNotifier(file, {
+      platform: "win32",
+      disabledByEnv: false,
+      protector,
+      runCommand: async () => {},
+      fetchImpl: async (url, init) => {
+        fetchCalls.push({ url, init });
+        if (url.includes("api.telegram.org")) {
+          throw new Error(`request to ${url} failed`);
+        }
+        return { ok: true, status: 200 };
+      },
+    });
+    await notifier.configure({
+      desktop: false,
+      sound: false,
+      webhookUrl: "https://discord.com/api/webhooks/999/top-secret-token",
+      telegramBotToken: "123456789:SECRET_TOKEN_ABCDEFGHIJKLMN",
+      telegramChatId: "123456",
+    });
+
+    const onDisk = await readFile(file, "utf8");
+    expect(onDisk).toContain("protectedSecrets");
+    expect(onDisk).not.toContain("top-secret-token");
+    expect(onDisk).not.toContain("SECRET_TOKEN_ABCDEFGHIJKLMN");
+
+    const res = await notifier.sendTest();
+    expect(fetchCalls.find((c) => c.url.includes("discord.com"))?.init?.redirect).toBe("error");
+    expect(res.errors.join(" ")).not.toContain("SECRET_TOKEN_ABCDEFGHIJKLMN");
+    expect(notifier.status().lastError).not.toContain("SECRET_TOKEN_ABCDEFGHIJKLMN");
+
+    // Backward-compatible load of legacy plaintext notifier.json
+    const legacyFile = resolve(dir, "legacy-notifier.json");
+    await writeFile(
+      legacyFile,
+      JSON.stringify({
+        version: 1,
+        enabled: true,
+        desktop: false,
+        sound: false,
+        webhookUrl: "https://ntfy.sh/legacy-topic",
+        telegramBotToken: "",
+        telegramChatId: "",
+      }),
+      "utf8",
+    );
+    const legacy = new BotNotifier(legacyFile, { protector });
+    await legacy.init();
+    expect(legacy.status().webhookConfigured).toBe(true);
+    expect(legacy.status().webhookHost).toBe("ntfy.sh");
   });
 });

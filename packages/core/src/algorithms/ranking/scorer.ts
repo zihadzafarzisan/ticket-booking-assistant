@@ -27,6 +27,7 @@ export interface RankingCriteria {
   preferredTime?: string; // 'morning' | 'afternoon' | 'evening' | 'night'
   preferredTimes?: string[]; // Multiple time slots e.g. ['afternoon', 'evening']
   allowedRows?: string[]; // e.g. ['B', 'C', 'D', 'E', 'F']
+  allowRowFallback?: boolean; // Apply soft penalty instead of 0 for progressive fallback rows
   preferredCinemaIds?: string[];
   preferredLocationIds?: string[]; // Multiple branch IDs e.g. ['bashundhara', 'sony-square']
   preferredScreenTypes?: ScreenType[];
@@ -156,10 +157,14 @@ function calculateSeatQualityScore(
   block: SeatBlock,
   criteria?: RankingCriteria,
 ): number {
-  // If allowedRows is specified and block is not in it, penalize to 0
+  // If allowedRows is specified and block is not in it, penalize to 0 unless row fallback is enabled.
+  let fallbackPenalty = 1;
   if (criteria?.allowedRows && criteria.allowedRows.length > 0) {
     if (!isRowAllowed(block.row, criteria.allowedRows)) {
-      return 0;
+      if (!criteria.allowRowFallback) {
+        return 0;
+      }
+      fallbackPenalty = 0.65;
     }
   }
 
@@ -173,9 +178,10 @@ function calculateSeatQualityScore(
   const clampedCenter = Math.max(0, Math.min(1, block.centerScore));
   const rowScore = calculateRowPositionScore(block.row);
   const score =
-    clampedCenter * centerWeight +
-    capacityScore * capacityWeight +
-    rowScore * rowWeight;
+    (clampedCenter * centerWeight +
+      capacityScore * capacityWeight +
+      rowScore * rowWeight) *
+    fallbackPenalty;
 
   return Math.max(0, Math.min(1, score));
 }

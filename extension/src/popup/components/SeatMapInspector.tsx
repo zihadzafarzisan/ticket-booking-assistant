@@ -56,7 +56,11 @@ export function SeatMapInspector({
       response => {
         if (!mounted) return;
         setLoading(false);
-        if (response && response.rows) {
+        if (chrome.runtime.lastError) {
+          console.warn('[SeatMapInspector] Message error:', chrome.runtime.lastError.message);
+          return;
+        }
+        if (response && response.rows && !response.error) {
           setSeatMap(response);
         }
       }

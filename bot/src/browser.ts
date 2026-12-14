@@ -208,7 +208,10 @@ export class BrowserDriver implements BrowserPort {
   private paymentKeys = new Set<string>();
   private selections = new Map<string, { input: string; labels: string[] }>();
   private watchLoginAttempts = new Map<string, LoginAttempt>();
-  private refreshInFlight = new Map<string, Promise<PageRefreshResult>>();
+  private refreshInFlight = new Map<
+    string,
+    { promise: Promise<PageRefreshResult>; url: string; signal: AbortSignal }
+  >();
   private bookingQueue: Promise<unknown> = Promise.resolve();
   private disconnectListeners = new Set<() => void>();
   private attachedPages = new WeakSet<Page>();
@@ -300,19 +303,43 @@ export class BrowserDriver implements BrowserPort {
     };
   }
 
-  private async ensureContext(connectOnly = false): Promise<BrowserContext> {
+  private async ensureContext(
+    connectOnly = false,
+    signal?: AbortSignal,
+  ): Promise<BrowserContext> {
+    signal?.throwIfAborted();
     if (this.context) {
       const browser = this.context.browser?.();
       if (!browser || browser.isConnected()) return this.context;
       this.handleContextDisconnected(this.context);
     }
-    if (this.launching) return this.launching;
-    this.launching = (async () => {
+    if (this.launching) {
+      if (!signal) return this.launching;
+      return new Promise<BrowserContext>((resolvePromise, rejectPromise) => {
+        if (signal.aborted) {
+          rejectPromise(signal.reason);
+          return;
+        }
+        const onAbort = () => rejectPromise(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        this.launching!.then(
+          (ctx) => {
+            signal.removeEventListener("abort", onAbort);
+            resolvePromise(ctx);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            rejectPromise(err);
+          },
+        );
+      });
+    }
+    const launching = (async () => {
       await mkdir(this.profilePath, { recursive: true });
       const context = this.options.connection
         ? await (connectOnly
-            ? this.options.connection.connect()
-            : this.options.connection.openRegular())
+            ? this.options.connection.connect(signal)
+            : this.options.connection.openRegular(signal))
         : await chromium.launchPersistentContext(this.profilePath, {
             headless: this.headless,
             viewport: null,
@@ -327,10 +354,29 @@ export class BrowserDriver implements BrowserPort {
       });
       return context;
     })();
+    this.launching = launching;
     try {
-      return await this.launching;
+      if (!signal) return await launching;
+      return await new Promise<BrowserContext>((resolvePromise, rejectPromise) => {
+        if (signal.aborted) {
+          rejectPromise(signal.reason);
+          return;
+        }
+        const onAbort = () => rejectPromise(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        launching.then(
+          (ctx) => {
+            signal.removeEventListener("abort", onAbort);
+            resolvePromise(ctx);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            rejectPromise(err);
+          },
+        );
+      });
     } finally {
-      this.launching = undefined;
+      if (this.launching === launching) this.launching = undefined;
     }
   }
 
@@ -359,10 +405,15 @@ export class BrowserDriver implements BrowserPort {
     if (!page) {
       page = await context.newPage();
       this.preparePage(page);
-      await page.goto("https://kichole.com/?tenant=star-cineplex", {
-        waitUntil: "domcontentloaded",
-        timeout: 30_000,
-      });
+      try {
+        await page.goto("https://kichole.com/?tenant=star-cineplex", {
+          waitUntil: "domcontentloaded",
+          timeout: 30_000,
+        });
+      } catch (error) {
+        await page.close().catch(() => {});
+        throw error;
+      }
     } else {
       this.preparePage(page);
     }
@@ -419,14 +470,21 @@ export class BrowserDriver implements BrowserPort {
       await this.raiseWindow(existing);
       return;
     }
+    const targetUrl = allowedBookingUrlForSource(show.bookingUrl, source);
     const context = await this.ensureContext();
     const opened = await context.newPage();
     this.preparePage(opened);
     this.pages.set(key, opened);
-    await opened.goto(allowedBookingUrlForSource(show.bookingUrl, source), {
-      waitUntil: "domcontentloaded",
-      timeout: 30_000,
-    });
+    try {
+      await opened.goto(targetUrl, {
+        waitUntil: "domcontentloaded",
+        timeout: 30_000,
+      });
+    } catch (error) {
+      this.pages.delete(key);
+      await opened.close().catch(() => {});
+      throw error;
+    }
     await this.raiseWindow(opened);
   }
 
@@ -438,14 +496,16 @@ export class BrowserDriver implements BrowserPort {
   ): Promise<PageRefreshResult> {
     signal.throwIfAborted();
     const active = this.refreshInFlight.get(taskId);
-    if (active) return active;
+    if (active && !active.signal.aborted && active.url === targetUrl) {
+      return active.promise;
+    }
     const run = this.performRefreshPage(taskId, targetUrl, input, signal).finally(
       () => {
-        if (this.refreshInFlight.get(taskId) === run)
+        if (this.refreshInFlight.get(taskId)?.promise === run)
           this.refreshInFlight.delete(taskId);
       },
     );
-    this.refreshInFlight.set(taskId, run);
+    this.refreshInFlight.set(taskId, { promise: run, url: targetUrl, signal });
     return run;
   }
 
@@ -463,7 +523,7 @@ export class BrowserDriver implements BrowserPort {
     const showKey = showId ? `${taskId}:${showId}` : undefined;
 
     signal.throwIfAborted();
-    const context = await this.ensureContext();
+    const context = await this.ensureContext(false, signal);
     signal.throwIfAborted();
 
     let page =
@@ -592,30 +652,59 @@ export class BrowserDriver implements BrowserPort {
       const availableTargetSeats = targetSeats.filter((label) =>
         availableSet.has(label),
       );
+      const seatMeta = {
+        cinemaId: "star-cineplex",
+        movieId: input.targetMovieId || "live-movie",
+        showtimeId: showId || "live-show",
+        hallName: input.preferredHall || "Star Cineplex Hall",
+        screenType: "standard",
+      };
       const exactSelection =
         targetSeats.length > 0
           ? selectExactLiveSeats(
               liveSeats,
               targetSeats,
               input,
-              {
-                cinemaId: "star-cineplex",
-                movieId: input.targetMovieId || "live-movie",
-                showtimeId: showId || "live-show",
-                hallName: input.preferredHall || "Star Cineplex Hall",
-                screenType: "standard",
-              },
+              seatMeta,
               false,
             )
           : [];
+      const fallbackMatch =
+        exactOnly || !available.length
+          ? []
+          : pickFallbackSeats(
+              liveSeats,
+              {
+                id: seatMeta.showtimeId,
+                movie: { id: seatMeta.movieId, title: input.movieName },
+                cinema: { id: seatMeta.cinemaId, name: "Star Cineplex", location: "Dhaka" },
+                hall: {
+                  id: "live-hall",
+                  name: seatMeta.hallName,
+                  screenType: "standard",
+                  capacity: liveSeats.length,
+                },
+                date: input.targetDate,
+                time: input.preferredShowtime || "00:00",
+                screenType: "standard",
+                price: 0,
+                currency: "BDT",
+                availableSeats: available.length,
+                totalSeats: liveSeats.length,
+                bookingUrl: url,
+              },
+              input,
+              new Set(),
+              targetSeats,
+            );
       const dropDetected = targetSeats.length
         ? exactOnly
           ? availableTargetSeats.length >= input.requiredSeats &&
             exactSelection.length === input.requiredSeats
           : (availableTargetSeats.length >= input.requiredSeats &&
               exactSelection.length === input.requiredSeats) ||
-            available.length >= input.requiredSeats
-        : available.length >= input.requiredSeats;
+            fallbackMatch.length === input.requiredSeats
+        : fallbackMatch.length === input.requiredSeats;
 
       return {
         refreshedAt: new Date().toISOString(),
@@ -651,11 +740,40 @@ export class BrowserDriver implements BrowserPort {
     input: TaskInput,
     signal: AbortSignal,
   ): Promise<BrowserHandoff> {
-    const next = this.bookingQueue
-      .catch(() => {})
-      .then(() => this.performReservation(taskId, show, input, signal));
-    this.bookingQueue = next;
-    return next;
+    if (signal.aborted) return Promise.reject(signal.reason);
+    const prev = this.bookingQueue;
+    let releaseQueue!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      releaseQueue = resolve;
+    });
+    this.bookingQueue = prev.catch(() => {}).then(() => gate);
+
+    const waitForTurn = new Promise<void>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+      prev
+        .catch(() => {})
+        .then(() => {
+          signal.removeEventListener("abort", onAbort);
+          if (signal.aborted) reject(signal.reason);
+          else resolve();
+        });
+    });
+
+    return waitForTurn.then(
+      () =>
+        this.performReservation(taskId, show, input, signal).finally(() => {
+          releaseQueue();
+        }),
+      (err) => {
+        releaseQueue();
+        throw err;
+      },
+    );
   }
 
   private async performReservation(
@@ -668,7 +786,7 @@ export class BrowserDriver implements BrowserPort {
     const targetSeats = normalizeTargetSeats(input);
     const exactOnly = input.exactSeatsOnly === true;
     const url = allowedBookingUrlForSource(show.bookingUrl, input.source);
-    const context = await this.ensureContext();
+    const context = await this.ensureContext(false, signal);
     signal.throwIfAborted();
 
     const key = `${taskId}:${show.id}`;
@@ -1003,7 +1121,7 @@ export class BrowserDriver implements BrowserPort {
         `The live page has no matching group of ${expectedSeatCount} seats. Review the seat map or adjust this task.`,
         [],
         {
-          retryable: targetSeats.length > 0,
+          retryable: input.mode === "monitor" || targetSeats.length > 0,
           reason: "exact_seats_unavailable",
         },
       );
@@ -1111,7 +1229,10 @@ export class BrowserDriver implements BrowserPort {
       labels: [...labels],
     });
 
-    if ((await checkout.count()) && (await checkout.isEnabled())) {
+    if (
+      (await checkout.count().catch(() => 0)) &&
+      (await checkout.isEnabled({ timeout: 2000 }).catch(() => false))
+    ) {
       signal.throwIfAborted();
       await dismissFloatingBanners(page);
       signal.throwIfAborted();
@@ -1121,7 +1242,7 @@ export class BrowserDriver implements BrowserPort {
       await page.waitForLoadState("domcontentloaded").catch(() => {});
       await Promise.race([
         page
-          .waitForURL(/\/(checkout|payment|login|signin)(\/|\?|$)/, {
+          .waitForURL(/\/(checkout|payment|login|signin|sign-in|auth)(\/|\?|$)/i, {
             timeout: 2000,
           })
           .catch(() => {}),
@@ -1182,8 +1303,8 @@ export class BrowserDriver implements BrowserPort {
         if (
           stillSelected.length === labels.length &&
           stillSelected.every((seat) => desiredLabels.has(seat.label)) &&
-          (await checkout.isVisible()) &&
-          (await checkout.isEnabled())
+          (await checkout.isVisible().catch(() => false)) &&
+          (await checkout.isEnabled({ timeout: 2000 }).catch(() => false))
         ) {
           signal.throwIfAborted();
           await dismissFloatingBanners(page);
@@ -1868,7 +1989,44 @@ export function readLiveSeats() {
     "taken",
     "disabled",
   ]);
-  const selectedClassWords = new Set(["selected", "active"]);
+  const selectedClassWords = new Set(["selected"]);
+  const nonSeatPrefixes = new Set([
+    "JAN",
+    "FEB",
+    "MAR",
+    "APR",
+    "MAY",
+    "JUN",
+    "JUL",
+    "AUG",
+    "SEP",
+    "OCT",
+    "NOV",
+    "DEC",
+    "MON",
+    "TUE",
+    "WED",
+    "THU",
+    "FRI",
+    "SAT",
+    "SUN",
+    "BDT",
+    "USD",
+    "EUR",
+    "GBP",
+    "INR",
+    "TK",
+    "PM",
+    "AM",
+  ]);
+  const scanPrefix = `s${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const clearStaleTokens = (root: Document | ShadowRoot) => {
+    const stale = root.querySelectorAll("[data-ticket-bot-seat]");
+    for (let i = 0; i < stale.length; i++) {
+      stale[i].removeAttribute("data-ticket-bot-seat");
+    }
+  };
+  clearStaleTokens(document);
   const knownCategories = new Set([
     "regular",
     "standard",
@@ -1900,22 +2058,28 @@ export function readLiveSeats() {
     }
     return false;
   };
-  const extractPair = (raw: string): [string, string] | undefined => {
+  const extractPair = (
+    raw: string,
+    strictDirectOnly = false,
+  ): [string, string] | undefined => {
     const value = raw.trim().toUpperCase();
     if (!value) return undefined;
+    const validRow = (r: string) => !nonSeatPrefixes.has(r);
     const direct = value.match(/^([A-Z]{1,3})[\s_-]*0*([1-9]\d{0,2})$/);
-    if (direct) return [direct[1], direct[2]];
+    if (direct && validRow(direct[1])) return [direct[1], direct[2]];
+    if (strictDirectOnly) return undefined;
     const row = value.match(/\bROW:?\s*([A-Z]{1,3})\b/);
     const num = value.match(
       /\bSEAT:?\s*(?:[A-Z]{1,3}[\s_-]*)?0*([1-9]\d{0,2})\b/,
     );
-    if (row && num) return [row[1], num[1]];
+    if (row && num && validRow(row[1])) return [row[1], num[1]];
     const seatInline = value.match(
       /\bSEAT:?\s*([A-Z]{1,3})[\s_-]*0*([1-9]\d{0,2})\b/,
     );
-    if (seatInline) return [seatInline[1], seatInline[2]];
+    if (seatInline && validRow(seatInline[1]))
+      return [seatInline[1], seatInline[2]];
     const leading = value.match(/^([A-Z]{1,3})[\s_-]*0*([1-9]\d{0,2})\b/);
-    if (leading) return [leading[1], leading[2]];
+    if (leading && validRow(leading[1])) return [leading[1], leading[2]];
     return undefined;
   };
   const result: Array<{
@@ -1951,17 +2115,25 @@ export function readLiveSeats() {
       const title = el.getAttribute("title") || "";
       const text = (el.textContent || "").trim();
 
+      const hasExplicitSeatAttr = Boolean(
+        dataLabel || dataSeat || (dataRow && dataNum) || opaqueId,
+      );
+      const isGenericGridcell =
+        !hasExplicitSeatAttr &&
+        el.getAttribute("role") === "gridcell" &&
+        !/\bseat\b/i.test(`${aria} ${title}`);
       const pair =
         extractPair(dataLabel) ||
         extractPair(dataSeat) ||
         (dataRow &&
         /^[A-Z]{1,3}$/.test(dataRow) &&
+        !nonSeatPrefixes.has(dataRow) &&
         /^0*[1-9]\d{0,2}$/.test(dataNum)
           ? ([dataRow, dataNum] as [string, string])
           : undefined) ||
-        extractPair(aria) ||
-        extractPair(title) ||
-        extractPair(text) ||
+        extractPair(aria, isGenericGridcell) ||
+        extractPair(title, isGenericGridcell) ||
+        extractPair(text, isGenericGridcell) ||
         extractPair(opaqueId);
       if (!pair) continue;
 
@@ -1971,7 +2143,7 @@ export function readLiveSeats() {
       if (seen.has(label)) continue;
       seen.add(label);
 
-      const token = `seat-${result.length}`;
+      const token = `${scanPrefix}-${result.length}`;
       el.setAttribute("data-ticket-bot-seat", token);
 
       const statusAttrs = [
@@ -2052,6 +2224,7 @@ export function readLiveSeats() {
         const node = all[i];
         const shadow = (node as HTMLElement).shadowRoot;
         if (shadow) {
+          clearStaleTokens(shadow);
           deepNodes.push(...Array.from(shadow.querySelectorAll(selector)));
           collectDeep(shadow);
         }
@@ -2059,6 +2232,7 @@ export function readLiveSeats() {
           try {
             const doc = (node as HTMLIFrameElement).contentDocument;
             if (doc) {
+              clearStaleTokens(doc);
               deepNodes.push(...Array.from(doc.querySelectorAll(selector)));
               collectDeep(doc);
             }

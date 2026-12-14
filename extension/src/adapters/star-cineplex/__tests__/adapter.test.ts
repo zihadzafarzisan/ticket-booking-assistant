@@ -23,13 +23,11 @@ describe('StarCineplexAdapter pipeline', () => {
 
     // Find a movie that has showtimes
     let foundShowtimes: any[] = [];
-    let targetMovie = movies[0];
 
     for (const movie of movies) {
       const shows = await adapter.getShowtimes(movie);
       if (shows.length > 0) {
         foundShowtimes = shows;
-        targetMovie = movie;
         break;
       }
     }

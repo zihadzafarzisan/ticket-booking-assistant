@@ -11,20 +11,20 @@ import { DemoAdapter } from '../adapters/demo/adapter';
 import {
   detectSeatBlocks,
   filterBlocksByRequirement,
-  selectOptimalSeats,
   fulfillRequiredSeats,
   createCompositeSeatBlock,
 } from '../algorithms/seat-block/index';
 import { rankResults, RankingCriteria, RankingWeights } from '../algorithms/ranking/scorer';
-import { Showtime, matchesLocation, getShowtimeLocationId, STAR_CINEPLEX_LOCATIONS } from '../types/cinema';
+import { Showtime, matchesLocation, getShowtimeLocationId } from '../types/cinema';
 import { Seat, SeatBlock, SeatMap } from '../types/seat';
 import { SniperEngine } from '../services/sniper-engine';
-import { SniperConfig } from '../types/sniper';
-import { getTimeSlot, DEFAULT_ALLOWED_ROWS, isRowAllowed } from '../utils/date';
+import type { SniperState } from '../types/sniper';
+import { getTimeSlot, DEFAULT_ALLOWED_ROWS, isRowAllowed, normalizeToIsoDate } from '../utils/date';
 
 export interface DiscoveryRequest {
   movieName: string;
   requiredSeats: number;
+  targetDate?: string;
   criteria?: RankingCriteria;
   weights?: RankingWeights;
 }
@@ -74,6 +74,34 @@ adapterRegistry.register(demoAdapter);
 // Initialize background seat sniper engine
 const sniperEngine = new SniperEngine();
 
+function broadcastSniperState(state: SniperState): void {
+  if (typeof chrome === 'undefined') return;
+  try {
+    chrome.runtime?.sendMessage({
+      type: 'SNIPER_STATE_CHANGED',
+      payload: state,
+    }).catch(() => {});
+  } catch {
+    // Ignore when no extension popup is open
+  }
+  if (chrome.tabs?.query) {
+    chrome.tabs
+      .query({ url: ['https://*.starcineplex.com/*', 'https://starcineplex.com/*', 'https://*.kichole.com/*', 'https://kichole.com/*'] })
+      .then(tabs => {
+        for (const tab of tabs) {
+          if (tab.id) {
+            chrome.tabs
+              .sendMessage(tab.id, { type: 'SNIPER_STATE_CHANGED', payload: state })
+              .catch(() => {});
+          }
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+sniperEngine.onStateChange(broadcastSniperState);
+
 /**
  * Main discovery orchestration
  */
@@ -121,6 +149,12 @@ async function runDiscovery(request: DiscoveryRequest): Promise<DiscoveryRespons
   // If Star Cineplex has matching showtimes, prioritize live cinema results
   const starShowtimes = allShowtimes.filter(s => s.cinema.id === starAdapter.id);
   let targetShowtimes = starShowtimes.length > 0 ? starShowtimes : allShowtimes;
+
+  // Filter strictly by requested target date when provided
+  if (request.targetDate && request.targetDate.trim()) {
+    const normalizedDate = normalizeToIsoDate(request.targetDate.trim());
+    targetShowtimes = targetShowtimes.filter(s => s.date === normalizedDate);
+  }
 
   // Filter for showtimes that match preferred multiple locations (e.g. Bashundhara City, Sony Square)
   if (request.criteria?.preferredLocationIds && request.criteria.preferredLocationIds.length > 0) {
@@ -265,7 +299,7 @@ async function handleRecheckAndReserve(req: ReserveRequest): Promise<ReserveResp
   }
 
   // 2. Select the optimal seats (strictly fulfilling requiredSeats)
-  let candidateBlocks = req.candidateBlocks && req.candidateBlocks.length > 0
+  const candidateBlocks = req.candidateBlocks && req.candidateBlocks.length > 0
     ? req.candidateBlocks
     : [seatBlock];
   let optimalSeats = fulfillRequiredSeats(
@@ -329,12 +363,21 @@ async function handleRecheckAndReserve(req: ReserveRequest): Promise<ReserveResp
 
       // When the tab finishes loading, trigger the content script to select seats
       if (tabId) {
-        chrome.tabs.onUpdated.addListener(function listener(updatedTabId, info) {
-          if (updatedTabId === tabId && info.status === 'complete') {
-            chrome.tabs.onUpdated.removeListener(listener);
+        const createdTabId = tabId;
+        let settled = false;
+        const cleanup = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(cleanupTimer);
+          chrome.tabs.onUpdated.removeListener(listener);
+          chrome.tabs.onRemoved?.removeListener(onRemoved);
+        };
+        const listener = (updatedTabId: number, info: chrome.tabs.TabChangeInfo) => {
+          if (updatedTabId === createdTabId && info.status === 'complete') {
+            cleanup();
             // Brief pause for client hydration
             setTimeout(() => {
-              chrome.tabs.sendMessage(tabId!, {
+              chrome.tabs.sendMessage(createdTabId, {
                 type: 'SELECT_AND_RESERVE',
                 payload: {
                   seatLabels,
@@ -347,7 +390,13 @@ async function handleRecheckAndReserve(req: ReserveRequest): Promise<ReserveResp
               });
             }, 1200);
           }
-        });
+        };
+        const onRemoved = (removedTabId: number) => {
+          if (removedTabId === createdTabId) cleanup();
+        };
+        const cleanupTimer = setTimeout(cleanup, 30000);
+        chrome.tabs.onUpdated.addListener(listener);
+        chrome.tabs.onRemoved?.addListener(onRemoved);
       }
     } catch (tabErr) {
       console.warn('[Movie Assistant] Could not open booking tab:', tabErr);
@@ -484,7 +533,19 @@ async function handleAutoDiscoverAndReserve(request: DiscoveryRequest): Promise<
 }
 
 // Runtime message routing
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (
+    chrome.runtime?.id &&
+    sender?.id &&
+    sender.id !== chrome.runtime.id
+  ) {
+    return false;
+  }
+  if (!message || typeof message !== 'object' || typeof message.type !== 'string') {
+    sendResponse({ error: 'Invalid message format' });
+    return false;
+  }
+
   if (message.type === 'AUTO_DISCOVER_AND_RESERVE') {
     handleAutoDiscoverAndReserve(message.request)
       .then(sendResponse)
@@ -554,11 +615,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   // Seat Drop Sniper message routing
   if (message.type === 'START_SNIPER') {
-    sniperEngine
-      .start(message.config)
+    sniperEngine.ready
+      .then(() => sniperEngine.start(message.config))
       .then(state => {
         if (typeof chrome !== 'undefined' && chrome.alarms) {
-          chrome.alarms.create('sniper-heartbeat', { periodInMinutes: 0.1 });
+          chrome.alarms.create('sniper-heartbeat', { periodInMinutes: 0.5 });
         }
         sendResponse({ success: true, state });
       })
@@ -569,37 +630,49 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === 'STOP_SNIPER') {
-    if (typeof chrome !== 'undefined' && chrome.alarms) {
-      chrome.alarms.clear('sniper-heartbeat');
-    }
-    const state = sniperEngine.stop(message.reason);
-    sendResponse({ success: true, state });
+    sniperEngine.ready
+      .then(() => {
+        if (typeof chrome !== 'undefined' && chrome.alarms) {
+          chrome.alarms.clear('sniper-heartbeat');
+        }
+        const state = sniperEngine.stop(message.reason);
+        sendResponse({ success: true, state });
+      })
+      .catch(err => {
+        sendResponse({ success: false, error: err.message });
+      });
     return true;
   }
 
   if (message.type === 'GET_SNIPER_STATE') {
-    sendResponse(sniperEngine.getState());
+    sniperEngine.ready
+      .then(() => sendResponse(sniperEngine.getState()))
+      .catch(() => sendResponse(sniperEngine.getState()));
     return true;
   }
 
   if (message.type === 'SNIPER_CHECK_NOW') {
-    sniperEngine
-      .checkNow()
-      .then(result => sendResponse(result))
-      .catch(err => sendResponse({ found: false, error: err.message }));
+    sniperEngine.ready
+      .then(() => sniperEngine.checkNow())
+      .then(result => sendResponse({ ...result, state: sniperEngine.getState() }))
+      .catch(err => sendResponse({ found: false, error: err.message, state: sniperEngine.getState() }));
     return true;
   }
 
   if (message.type === 'SNIPER_HEARTBEAT') {
-    const state = sniperEngine.getState();
-    if (state.config?.active && state.status === 'refreshing') {
-      const elapsed = Date.now() - (state.lastCheckTime || 0);
-      const threshold = (state.config.intervalSeconds || 2.5) * 1500;
-      if (elapsed > threshold) {
-        sniperEngine.tick().catch(() => {});
-      }
-    }
-    sendResponse({ alive: true, state });
+    sniperEngine.ready
+      .then(() => {
+        const state = sniperEngine.getState();
+        if (state.config?.active && state.status === 'refreshing') {
+          const elapsed = Date.now() - (state.lastCheckTime || 0);
+          const threshold = (state.config.intervalSeconds || 2.5) * 1500;
+          if (elapsed > threshold) {
+            sniperEngine.tick().catch(() => {});
+          }
+        }
+        sendResponse({ alive: true, state });
+      })
+      .catch(() => sendResponse({ alive: true, state: sniperEngine.getState() }));
     return true;
   }
 
@@ -627,43 +700,37 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'POPOUT_CLOSED') {
     activePopoutWindowId = null;
     currentDiscoveryId++;
-    sniperEngine.stop('Popout window closed by user');
-    if (typeof chrome !== 'undefined' && chrome.alarms) {
-      chrome.alarms.clear('sniper-heartbeat');
-    }
-    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-      chrome.storage.local.remove(['lastAutoBooked', 'sniperState', 'pendingReservation']).catch(() => {});
-    }
     sendResponse({ success: true });
     return true;
   }
 
   if (message.type === 'RESET_AND_START_OVER') {
-    currentDiscoveryId++;
-    const state = sniperEngine.stop('User refreshed and started over');
-    if (typeof chrome !== 'undefined' && chrome.alarms) {
-      chrome.alarms.clear('sniper-heartbeat');
-    }
-    if (typeof chrome !== 'undefined' && chrome.storage?.local) {
-      chrome.storage.local.remove(['lastAutoBooked', 'sniperState', 'pendingReservation']).catch(() => {});
-    }
-    sendResponse({ success: true, state });
+    sniperEngine.ready
+      .then(() => {
+        currentDiscoveryId++;
+        const state = sniperEngine.stop('User refreshed and started over');
+        if (typeof chrome !== 'undefined' && chrome.alarms) {
+          chrome.alarms.clear('sniper-heartbeat');
+        }
+        if (typeof chrome !== 'undefined' && chrome.storage?.local) {
+          chrome.storage.local
+            .remove(['lastAutoBooked', 'sniperState', 'pendingReservation', 'pendingReservations'])
+            .catch(() => {});
+        }
+        sendResponse({ success: true, state });
+      })
+      .catch(err => sendResponse({ success: false, error: err.message }));
     return true;
   }
 });
 
-// Window listener to auto-stop tasks when user closes the popout window
+// Track popout window closure without killing active background sniper jobs
 if (typeof chrome !== 'undefined' && chrome.windows?.onRemoved) {
   chrome.windows.onRemoved.addListener(closedWindowId => {
     if (closedWindowId === activePopoutWindowId) {
       activePopoutWindowId = null;
-      console.log('[Movie Assistant] Popout window closed. Stopping background tasks.');
       currentDiscoveryId++;
-      sniperEngine.stop('Popout window closed');
-      if (chrome.alarms) {
-        chrome.alarms.clear('sniper-heartbeat');
-      }
-      chrome.storage.local.remove(['lastAutoBooked', 'sniperState', 'pendingReservation']).catch(() => {});
+      console.log('[Movie Assistant] Popout window closed. Active sniper continues in background.');
     }
   });
 }
@@ -683,10 +750,14 @@ if (typeof chrome !== 'undefined' && chrome.runtime?.onConnect) {
 if (typeof chrome !== 'undefined' && chrome.alarms) {
   chrome.alarms.onAlarm.addListener(alarm => {
     if (alarm.name === 'sniper-heartbeat') {
-      const state = sniperEngine.getState();
-      if (state.config?.active) {
-        sniperEngine.tick().catch(console.error);
-      }
+      sniperEngine.ready
+        .then(() => {
+          const state = sniperEngine.getState();
+          if (state.config?.active) {
+            return sniperEngine.tick();
+          }
+        })
+        .catch(console.error);
     }
   });
 }

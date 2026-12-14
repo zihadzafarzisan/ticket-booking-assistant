@@ -1,6 +1,7 @@
 import { chromium, type Browser, type BrowserContext } from "playwright";
 import { spawn } from "node:child_process";
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { access, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 import { homedir } from "node:os";
 
@@ -143,6 +144,7 @@ export function validateBrowserEndpoint(raw: unknown): string {
 }
 export class BrowserConnection {
   private endpoint = "http://127.0.0.1:9222";
+  private epoch = 0;
   private browser?: Browser;
   private pending?: Promise<BrowserContext>;
   private opening?: Promise<BrowserContext>;
@@ -188,30 +190,79 @@ export class BrowserConnection {
       (value as { endpoint?: unknown })?.endpoint,
     );
     await mkdir(this.directory, { recursive: true });
-    await writeFile(
-      resolve(this.directory, "browser.json"),
-      JSON.stringify({ endpoint }),
-      { mode: 0o600 },
-    );
+    const target = resolve(this.directory, "browser.json");
+    const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      const fh = await open(temp, "w", 0o600);
+      try {
+        await fh.writeFile(JSON.stringify({ endpoint }), "utf8");
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          await rename(temp, target);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (
+            attempt === 3 ||
+            (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")
+          )
+            throw error;
+          await new Promise((done) => setTimeout(done, 40 * (attempt + 1)));
+        }
+      }
+    } catch (error) {
+      await rm(temp, { force: true }).catch(() => {});
+      throw error;
+    }
+    this.epoch++;
+    this.pending = undefined;
+    this.opening = undefined;
     await this.disconnect();
     this.endpoint = endpoint;
     return this.settings();
   }
-  private async attach(): Promise<BrowserContext> {
+  private raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(signal.reason);
+    return new Promise<T>((resolvePromise, rejectPromise) => {
+      const onAbort = () => rejectPromise(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolvePromise(value);
+        },
+        (error) => {
+          signal.removeEventListener("abort", onAbort);
+          rejectPromise(error);
+        },
+      );
+    });
+  }
+  private async attach(signal?: AbortSignal): Promise<BrowserContext> {
+    signal?.throwIfAborted();
     if (this.browser?.isConnected()) {
-      const existing = await selectRegularContext(this.browser);
+      const existing = await this.raceSignal(
+        selectRegularContext(this.browser),
+        signal,
+      );
       if (existing) return existing;
     }
-    if (this.pending) return this.pending;
-    const pending = this.attachOnce();
+    if (this.pending) return this.raceSignal(this.pending, signal);
+    const myEpoch = this.epoch;
+    const pending = this.attachOnce(myEpoch);
     this.pending = pending;
     try {
-      return await pending;
+      return await this.raceSignal(pending, signal);
     } finally {
       if (this.pending === pending) this.pending = undefined;
     }
   }
-  private async attachOnce(): Promise<BrowserContext> {
+  private async attachOnce(myEpoch: number): Promise<BrowserContext> {
     const endpoint = new URL(this.endpoint);
     let approval = endpoint.protocol === "ws:";
     let socket: URL;
@@ -302,6 +353,12 @@ export class BrowserConnection {
       await browser.close().catch(() => {});
       throw new Error("The browser has no regular session to connect to.");
     }
+    if (myEpoch !== this.epoch) {
+      await browser.close().catch(() => {});
+      throw new Error(
+        "Browser settings changed while connecting. Retry with the updated address.",
+      );
+    }
     this.browser = browser;
     browser.once?.("disconnected", () => {
       if (this.browser === browser) {
@@ -346,31 +403,39 @@ export class BrowserConnection {
       }
     }
   }
-  async connect(): Promise<BrowserContext> {
+  async connect(signal?: AbortSignal): Promise<BrowserContext> {
     try {
-      return await this.attach();
+      return await this.attach(signal);
     } catch (error) {
+      if (signal?.aborted) throw error;
       if (!(error instanceof BrowserUnavailableError)) throw error;
       throw new Error(
         "Cannot connect to your browser. In Settings, enable browser access or choose Open regular browser, then retry. Browsers need local debugging enabled before the bot can use their tabs.",
       );
     }
   }
-  async openRegular(): Promise<BrowserContext> {
-    if (this.opening) return this.opening;
-    const opening = this.openRegularOnce();
+  async openRegular(signal?: AbortSignal): Promise<BrowserContext> {
+    signal?.throwIfAborted();
+    if (this.opening) return this.raceSignal(this.opening, signal);
+    const myEpoch = this.epoch;
+    const opening = this.openRegularOnce(myEpoch);
     this.opening = opening;
     try {
-      return await opening;
+      return await this.raceSignal(opening, signal);
     } finally {
       if (this.opening === opening) this.opening = undefined;
     }
   }
-  private async openRegularOnce(): Promise<BrowserContext> {
+  private async openRegularOnce(myEpoch: number): Promise<BrowserContext> {
     try {
       return await this.attach();
     } catch (error) {
       if (!(error instanceof BrowserUnavailableError)) throw error;
+    }
+    if (myEpoch !== this.epoch) {
+      throw new Error(
+        "Browser settings changed while launching. Retry with the updated address.",
+      );
     }
     if (new URL(this.endpoint).protocol !== "http:")
       throw new Error(
@@ -392,45 +457,27 @@ export class BrowserConnection {
         : []),
       "about:blank",
     ];
-    let child;
-    if (process.platform === "win32" && !this.launchOptions.headless) {
-      // Use `cmd.exe /c start` so Windows opens a real visible desktop window in <1s
-      // even when Cinebot itself was launched from a hidden background process.
-      const argLine = args
-        .map((arg) => {
-          if (!/\s/.test(arg)) return arg;
-          const eq = arg.indexOf("=");
-          if (eq > 0 && arg.startsWith("--"))
-            return `${arg.slice(0, eq + 1)}"${arg.slice(eq + 1)}"`;
-          return `"${arg}"`;
-        })
-        .join(" ");
-      const cmdLine = `start "" "${executable}" ${argLine}`;
-      child = spawn("cmd.exe", ["/d", "/s", "/c", `"${cmdLine}"`], {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-        windowsVerbatimArguments: true,
-      });
-    } else {
-      child = spawn(executable, args, {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: false,
-      });
-    }
+    // Spawn browser directly with an argv array (never cmd.exe shell interpolation).
+    const child = spawn(executable, args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: Boolean(this.launchOptions.headless),
+    });
     let launchError = false;
     let exitCode: number | null | undefined;
     child.once("error", () => {
       launchError = true;
     });
-    if (process.platform !== "win32" || this.launchOptions.headless) {
-      child.once("exit", (code) => {
-        exitCode = code;
-      });
-    }
+    child.once("exit", (code) => {
+      exitCode = code;
+    });
     child.unref();
     for (let attempt = 0; attempt < 40 && !launchError; attempt++) {
+      if (myEpoch !== this.epoch) {
+        throw new Error(
+          "Browser settings changed while launching. Retry with the updated address.",
+        );
+      }
       try {
         return await this.attach();
       } catch (error) {

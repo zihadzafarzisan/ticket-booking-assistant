@@ -2,7 +2,7 @@
  * Tests for Seat Block Detection Algorithm
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import {
   detectSeatBlocks,
   filterBlocksByRequirement,

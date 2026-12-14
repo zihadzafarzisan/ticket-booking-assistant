@@ -10,7 +10,15 @@ export default function SeatInspector({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    dialog.current?.showModal();
+    const el = dialog.current;
+    if (el && !el.open) {
+      el.showModal();
+    }
+    return () => {
+      if (el?.open) {
+        el.close();
+      }
+    };
   }, []);
   const grouped = new Map<string, typeof candidate.seatBlock.seats>();
   for (const seat of candidate.seatBlock.seats) {

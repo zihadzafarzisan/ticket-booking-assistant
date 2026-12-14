@@ -17,10 +17,23 @@ export function normalizeToIsoDate(input: string): string {
   // Handle DD/MM/YYYY or DD-MM-YYYY
   const dmyMatch = trimmed.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
   if (dmyMatch) {
-    const day = dmyMatch[1].padStart(2, "0");
-    const month = dmyMatch[2].padStart(2, "0");
-    const year = dmyMatch[3];
-    return `${year}-${month}-${day}`;
+    const dayNum = Number(dmyMatch[1]);
+    const monthNum = Number(dmyMatch[2]);
+    const yearNum = Number(dmyMatch[3]);
+    const candidate = `${dmyMatch[3]}-${String(monthNum).padStart(2, "0")}-${String(dayNum).padStart(2, "0")}`;
+    const check = new Date(`${candidate}T00:00:00Z`);
+    if (
+      monthNum >= 1 &&
+      monthNum <= 12 &&
+      dayNum >= 1 &&
+      dayNum <= 31 &&
+      yearNum >= 1900 &&
+      Number.isFinite(check.getTime()) &&
+      check.toISOString().slice(0, 10) === candidate
+    ) {
+      return candidate;
+    }
+    return "";
   }
 
   // Handle natural language like "13th October", "13 October", "Oct 13"
@@ -69,24 +82,35 @@ export function getUpcomingDateOptions(count = 7): Array<{
     label: string;
     relativeLabel: string;
   }> = [];
-  const today = new Date();
+  // Align calendar dates with Bangladesh Standard Time (UTC+6) used by Star Cineplex & task validation.
+  const dhakaNow = new Date(Date.now() + 6 * 3600_000);
+  const baseUtcMidnight = Date.UTC(
+    dhakaNow.getUTCFullYear(),
+    dhakaNow.getUTCMonth(),
+    dhakaNow.getUTCDate(),
+  );
 
   for (let i = 0; i < count; i++) {
-    const d = new Date(today);
-    d.setDate(today.getDate() + i);
-
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, "0");
-    const day = String(d.getDate()).padStart(2, "0");
+    const d = new Date(baseUtcMidnight + i * 86_400_000);
+    const year = d.getUTCFullYear();
+    const month = String(d.getUTCMonth() + 1).padStart(2, "0");
+    const day = String(d.getUTCDate()).padStart(2, "0");
     const isoDate = `${year}-${month}-${day}`;
 
     let relativeLabel = "";
     if (i === 0) relativeLabel = "Today";
     else if (i === 1) relativeLabel = "Tomorrow";
-    else relativeLabel = d.toLocaleDateString("en-US", { weekday: "short" });
+    else
+      relativeLabel = d.toLocaleDateString("en-US", {
+        weekday: "short",
+        timeZone: "UTC",
+      });
 
-    const monthName = d.toLocaleDateString("en-US", { month: "short" });
-    const label = `${d.getDate()} ${monthName}`;
+    const monthName = d.toLocaleDateString("en-US", {
+      month: "short",
+      timeZone: "UTC",
+    });
+    const label = `${d.getUTCDate()} ${monthName}`;
 
     options.push({ isoDate, label, relativeLabel });
   }
@@ -165,6 +189,13 @@ export function isRowAllowed(
   allowedRows?: string[],
 ): boolean {
   if (!allowedRows || allowedRows.length === 0) return true;
-  const cleanLabel = normalizeRowLabel(rowLabel);
-  return allowedRows.some((a) => normalizeRowLabel(a) === cleanLabel);
+  const allowedNormalized = new Set(
+    allowedRows.map((a) => normalizeRowLabel(a)).filter(Boolean),
+  );
+  const parts = rowLabel
+    .split(",")
+    .map((part) => normalizeRowLabel(part))
+    .filter(Boolean);
+  if (!parts.length) return false;
+  return parts.every((part) => allowedNormalized.has(part));
 }

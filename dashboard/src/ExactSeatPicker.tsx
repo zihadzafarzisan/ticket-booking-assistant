@@ -12,6 +12,9 @@ export default function ExactSeatPicker({
   refreshBrowserPage,
   showRefreshToggle = true,
   requiredSeats,
+  rows = SEAT_ROWS,
+  cols = SEAT_PICKER_COLS,
+  maxSeats,
   onTargetSeatsChange,
   onExactSeatsOnlyChange,
   onRefreshBrowserPageChange,
@@ -21,6 +24,9 @@ export default function ExactSeatPicker({
   refreshBrowserPage: boolean;
   showRefreshToggle?: boolean;
   requiredSeats: number;
+  rows?: readonly string[];
+  cols?: readonly number[];
+  maxSeats?: number;
   onTargetSeatsChange(seats: string[]): void;
   onExactSeatsOnlyChange(exactOnly: boolean): void;
   onRefreshBrowserPageChange(enabled: boolean): void;
@@ -28,6 +34,11 @@ export default function ExactSeatPicker({
   const [text, setText] = useState(() => targetSeats.join(", "));
   const targetSeatsKey = targetSeats.join(",");
   const hasTargetSeats = targetSeats.length > 0;
+  const aisleAfter = Math.floor(cols.length / 2);
+  const firstRow = rows[0] || "A";
+  const lastRow = rows[rows.length - 1] || "P";
+  const firstCol = cols[0] ?? 1;
+  const lastCol = cols[cols.length - 1] ?? 16;
 
   useEffect(() => {
     setText((current) =>
@@ -46,7 +57,11 @@ export default function ExactSeatPicker({
   }, [hasTargetSeats, exactSeatsOnly, onExactSeatsOnlyChange]);
 
   const toggleSeat = (label: string) => {
-    const next = targetSeats.includes(label)
+    const isRemoving = targetSeats.includes(label);
+    if (!isRemoving && maxSeats && targetSeats.length >= maxSeats) {
+      return;
+    }
+    const next = isRemoving
       ? targetSeats.filter((seat) => seat !== label)
       : [...targetSeats, label];
     onTargetSeatsChange(next);
@@ -57,7 +72,15 @@ export default function ExactSeatPicker({
 
   const handleTextChange = (raw: string) => {
     setText(raw);
-    const parsed = parseTargetSeatsInput(raw);
+    const allowedSet = new Set(
+      rows.flatMap((r) => cols.map((c) => `${r}${c}`)),
+    );
+    const parsedAll = parseTargetSeatsInput(raw).filter((seat) =>
+      rows === SEAT_ROWS && cols === SEAT_PICKER_COLS
+        ? true
+        : allowedSet.has(seat),
+    );
+    const parsed = maxSeats ? parsedAll.slice(0, maxSeats) : parsedAll;
     if (parsed.join(",") !== targetSeatsKey) {
       onTargetSeatsChange(parsed);
       if (parsed.length === 0 && exactSeatsOnly) {
@@ -127,7 +150,9 @@ export default function ExactSeatPicker({
 
       <div className="seat-picker-map" role="group" aria-label="Interactive seat map">
         <div className="seat-picker-header">
-          <span className="seat-category-bar">STAR CINEPLEX HALL LAYOUT · ROWS A–P</span>
+          <span className="seat-category-bar">
+            STAR CINEPLEX HALL LAYOUT · ROWS {firstRow}–{lastRow}
+          </span>
           <span className="seat-picker-count">
             {targetSeats.length} selected
           </span>
@@ -139,13 +164,13 @@ export default function ExactSeatPicker({
         </div>
         <div className="seat-picker-scroll seat-picker-grid-wrap">
           <div className="seat-picker-grid">
-            {SEAT_ROWS.map((row) => (
+            {rows.map((row) => (
               <div className="seat-picker-row" key={row}>
                 <span className="seat-picker-row-label" aria-hidden="true">
                   {row}
                 </span>
                 <div className="seat-picker-cells">
-                  {SEAT_PICKER_COLS.map((col) => {
+                  {cols.map((col) => {
                     const label = `${row}${col}`;
                     const selected = targetSeats.includes(label);
                     return (
@@ -156,7 +181,7 @@ export default function ExactSeatPicker({
                         aria-label={`Seat ${label}`}
                         aria-pressed={selected}
                         title={label}
-                        className={`seat-picker-cell ${selected ? "selected" : ""} ${col === 8 ? "aisle-after" : ""}`}
+                        className={`seat-picker-cell ${selected ? "selected" : ""} ${col === aisleAfter ? "aisle-after" : ""}`}
                         onClick={() => toggleSeat(label)}
                       >
                         {col}
@@ -178,7 +203,7 @@ export default function ExactSeatPicker({
           </span>
           <span>
             <i />
-            Tap any seat A1–P16
+            Tap any seat {firstRow}{firstCol}–{lastRow}{lastCol}
           </span>
           <span>
             <i className="occupied" />

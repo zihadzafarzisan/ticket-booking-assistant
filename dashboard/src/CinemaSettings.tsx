@@ -144,7 +144,13 @@ export function CinemaSettings({
             void run(
               "open",
               async () => {
-                await api("/settings/browser", { endpoint });
+                const value = await api<{ endpoint: string }>(
+                  "/settings/browser",
+                  { endpoint },
+                );
+                setSettings((current) =>
+                  current ? { ...current, browser: value } : current,
+                );
                 await api("/browser/open", {});
               },
               "Regular cinema browser ready. Future bookings reuse its tabs and login.",

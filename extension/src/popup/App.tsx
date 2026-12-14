@@ -22,6 +22,7 @@ type AppTab = 'instant' | 'sniper';
 interface SearchParams {
   movie: string;
   seats: number;
+  targetDate?: string;
   preferredTimes?: TimeSlot[];
   allowedRows?: string[];
   preferredLocationIds?: string[];
@@ -111,7 +112,12 @@ export default function App() {
 
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {
       try {
-        await chrome.storage.local.remove(['lastAutoBooked', 'sniperState', 'pendingReservation']);
+        await chrome.storage.local.remove([
+          'lastAutoBooked',
+          'sniperState',
+          'pendingReservation',
+          'pendingReservations',
+        ]);
       } catch {}
     }
 
@@ -265,6 +271,7 @@ export default function App() {
         request: {
           movieName: params.movie,
           requiredSeats: params.seats,
+          targetDate: params.targetDate,
           criteria: {
             preferredTimes: params.preferredTimes,
             allowedRows: params.allowedRows || ['B', 'C', 'D', 'E', 'F'],
@@ -377,7 +384,19 @@ export default function App() {
    */
   const handleSniperCheckNow = async () => {
     try {
-      await sendMessageWithTimeout<any>({ type: 'SNIPER_CHECK_NOW' }, 8000);
+      const res = await sendMessageWithTimeout<any>({ type: 'SNIPER_CHECK_NOW' }, 8000);
+      if (res?.state) {
+        setSniperState(res.state);
+        if (res.state.status === 'booked' && res.state.result) {
+          setAutoBookedData({
+            result: res.state.result,
+            optimalSeatLabels: res.state.bookedSeats || [],
+            bookingUrl: res.state.bookingUrl || res.state.result.showtime.bookingUrl,
+            tabId: res.state.targetTabId,
+          });
+          setView('auto_booked');
+        }
+      }
     } catch (err) {
       console.error('Manual check failed:', err);
     }
@@ -495,7 +514,7 @@ export default function App() {
             {view === 'auto_booked' && autoBookedData && (
               <AutoBookedView
                 result={autoBookedData.result}
-                requiredSeats={lastSearch.seats}
+                requiredSeats={autoBookedData.optimalSeatLabels.length || lastSearch.seats}
                 optimalSeatLabels={autoBookedData.optimalSeatLabels}
                 bookingUrl={autoBookedData.bookingUrl}
                 tabId={autoBookedData.tabId}

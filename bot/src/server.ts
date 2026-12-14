@@ -31,20 +31,29 @@ class HttpError extends Error {
     super(message);
   }
 }
-async function body(req: IncomingMessage) {
+async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
   if (!req.headers["content-type"]?.includes("application/json"))
     throw new HttpError(415, "Send JSON requests.");
-  let value = "";
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
-    value += chunk;
-    if (Buffer.byteLength(value) > 32_768)
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+    totalBytes += buf.length;
+    if (totalBytes > 32_768)
       throw new HttpError(413, "Request is too large.");
+    chunks.push(buf);
   }
+  const value = Buffer.concat(chunks).toString("utf8");
+  let parsed: unknown;
   try {
-    return JSON.parse(value || "{}");
+    parsed = JSON.parse(value || "{}");
   } catch {
     throw new HttpError(400, "Invalid JSON.");
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HttpError(400, "Request body must be a JSON object.");
+  }
+  return parsed as Record<string, unknown>;
 }
 function json(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, {
@@ -81,7 +90,7 @@ export function createBotServer(
   runner: BotRunner,
   options: ServerOptions = {},
 ) {
-  const connections = new Set<ServerResponse>();
+  const connections = new Set<{ res: ServerResponse; cleanup: () => void }>();
   const server = createServer(async (req, res) => {
     try {
       const host = req.headers.host || "";
@@ -142,43 +151,61 @@ export function createBotServer(
             Connection: "keep-alive",
             "X-Content-Type-Options": "nosniff",
           });
-          connections.add(res);
-          const send = () => {
-            if (!res.destroyed)
-              res.write(
-                `event: snapshot\ndata: ${JSON.stringify(runner.snapshot())}\n\n`,
-              );
+          let closed = false;
+          const safeWrite = (chunk: string) => {
+            if (closed || res.destroyed || res.writableEnded) return;
+            try {
+              res.write(chunk);
+            } catch {
+              cleanup();
+            }
           };
-          const unsubscribe = runner.subscribe(send);
+          const send = () => {
+            safeWrite(
+              `event: snapshot\ndata: ${JSON.stringify(runner.snapshot())}\n\n`,
+            );
+          };
           const sendInventory = () => {
-            if (options.inventory && !res.destroyed)
-              res.write(
+            if (options.inventory)
+              safeWrite(
                 `event: inventory\ndata: ${JSON.stringify(options.inventory.snapshot())}\n\n`,
               );
           };
-          const unsubscribeInventory =
-            options.inventory?.subscribe(sendInventory);
           const sendSandbox = () => {
-            if (options.demoSandbox && !res.destroyed)
-              res.write(
+            if (options.demoSandbox)
+              safeWrite(
                 `event: demo-sandbox\ndata: ${JSON.stringify(options.demoSandbox.snapshot())}\n\n`,
               );
           };
+          const unsubscribe = runner.subscribe(send);
+          const unsubscribeInventory =
+            options.inventory?.subscribe(sendInventory);
           const unsubscribeSandbox =
             options.demoSandbox?.subscribe(sendSandbox);
-          send();
-          sendInventory();
-          sendSandbox();
           const keepalive = setInterval(() => {
-            if (!res.destroyed) res.write(": keepalive\n\n");
+            safeWrite(": keepalive\n\n");
           }, 15_000);
-          res.on("close", () => {
+          keepalive.unref?.();
+          const entry = {
+            res,
+            cleanup: () => {},
+          };
+          const cleanup = () => {
+            if (closed) return;
+            closed = true;
             clearInterval(keepalive);
             unsubscribe();
             unsubscribeInventory?.();
             unsubscribeSandbox?.();
-            connections.delete(res);
-          });
+            connections.delete(entry);
+          };
+          entry.cleanup = cleanup;
+          connections.add(entry);
+          send();
+          sendInventory();
+          sendSandbox();
+          res.on("close", cleanup);
+          res.on("error", cleanup);
           return;
         }
         if (req.method === "POST") {
@@ -208,20 +235,23 @@ export function createBotServer(
                 .snapshot()
                 .tasks.some(
                   (task) =>
-                    ["scanning", "selecting"].includes(task.status) ||
+                    ["scanning", "selecting", "awaiting_payment"].includes(
+                      task.status,
+                    ) ||
                     (task.status === "monitoring" &&
                       task.input?.refreshBrowserPage !== false),
                 )
             )
               throw new HttpError(
                 409,
-                "Stop active seat searches before changing the browser connection.",
+                "Stop active seat searches and complete open payments before changing the browser connection.",
               );
-            // Validate before disconnecting a working session.
+            // Validate and persist before disconnecting a working session.
             validateBrowserEndpoint(input.endpoint);
+            const saved = await options.browserConnection.configure(input);
             await runner.browser.close();
             runner.notifyBrowserChange?.();
-            json(res, 200, await options.browserConnection.configure(input));
+            json(res, 200, saved);
             return;
           }
           if (route === "/api/settings/notifier") {
@@ -371,7 +401,11 @@ export function createBotServer(
             route === "/api/browser/open" ||
             route === "/api/browser/connect"
           ) {
-            if (route === "/api/browser/open" && options.browserConnection)
+            if (
+              route === "/api/browser/open" &&
+              options.browserConnection &&
+              runner.browser.status().mode === "regular"
+            )
               await options.browserConnection.openRegular();
             await runner.browser.openSession(route === "/api/browser/connect");
             runner.notifyBrowserChange?.();
@@ -389,7 +423,9 @@ export function createBotServer(
               return;
             }
             if (action === "check") {
-              void runner.check(id);
+              void runner
+                .check(id)
+                .catch((error) => console.error("Check:", error));
               json(res, 202, { ok: true });
               return;
             }
@@ -406,6 +442,8 @@ export function createBotServer(
               await runner.remove(id);
             }
             if (action === "focus") {
+              if (typeof input.key !== "string" || !input.key.trim())
+                throw new HttpError(400, "Seat option key is required.");
               await runner.focus(id, input.key);
             }
             if (action === "reserve") {
@@ -421,10 +459,16 @@ export function createBotServer(
                   409,
                   "This task cannot start a reservation right now.",
                 );
-              if (input.key && !task.results.some((r) => r.key === input.key))
+              if (
+                input.key !== undefined &&
+                typeof input.key !== "string"
+              )
+                throw new HttpError(400, "Invalid seat option key.");
+              const key = typeof input.key === "string" ? input.key : undefined;
+              if (key && !task.results.some((r) => r.key === key))
                 throw new HttpError(404, "Seat option not found.");
               void runner
-                .reserve(id, input.key)
+                .reserve(id, key)
                 .catch((error) => console.error("Reservation:", error));
               json(res, 202, { ok: true });
               return;
@@ -508,7 +552,12 @@ export function createBotServer(
       if (req.method !== "GET" && req.method !== "HEAD")
         throw new HttpError(405, "Method not allowed.");
       const root = resolve(options.staticDirectory || "dashboard/dist");
-      const pathname = decodeURIComponent(route);
+      let pathname: string;
+      try {
+        pathname = decodeURIComponent(route);
+      } catch {
+        throw new HttpError(400, "Malformed URL path.");
+      }
       let file = resolve(root, `.${pathname}`);
       if (file !== root && !file.startsWith(root + sep))
         throw new HttpError(403, "Invalid path.");
@@ -517,7 +566,14 @@ export function createBotServer(
       } catch {
         file = resolve(root, "index.html");
       }
-      const content = await readFile(file);
+      let content: Buffer;
+      try {
+        content = await readFile(file);
+      } catch (readErr) {
+        if ((readErr as NodeJS.ErrnoException).code === "ENOENT")
+          throw new HttpError(404, "Dashboard assets are not built.");
+        throw new HttpError(500, "Unable to read static asset.");
+      }
       const mime: Record<string, string> = {
         ".html": "text/html; charset=utf-8",
         ".js": "text/javascript; charset=utf-8",
@@ -534,25 +590,39 @@ export function createBotServer(
       });
       res.end(req.method === "HEAD" ? undefined : content);
     } catch (error) {
+      const err = error as NodeJS.ErrnoException;
+      const isInternalFsOrType =
+        error instanceof TypeError ||
+        error instanceof RangeError ||
+        Boolean(err?.code && /^(ENOENT|EACCES|EPERM|EISDIR|EMFILE|ENOSPC)$/.test(err.code));
       const status =
         error instanceof HttpError
           ? error.status
-          : (error as Error).message === "Task not found."
+          : err?.message === "Task not found."
             ? 404
-            : 400;
-      if (!res.headersSent)
-        json(res, status, { error: (error as Error).message });
+            : isInternalFsOrType
+              ? 500
+              : 400;
+      const safeMessage =
+        status >= 500
+          ? "Internal server error."
+          : err?.message || "Bad request.";
+      if (!res.headersSent) json(res, status, { error: safeMessage });
       else res.end();
     }
   });
-  server.on("close", () => {
-    for (const res of connections) res.end();
-  });
+  const closeAllEvents = () => {
+    for (const entry of [...connections]) {
+      entry.cleanup();
+      if (!entry.res.destroyed && !entry.res.writableEnded) {
+        entry.res.end();
+      }
+    }
+    connections.clear();
+  };
+  server.on("close", closeAllEvents);
   return {
     server,
-    closeEvents: () => {
-      for (const res of connections) res.end();
-      connections.clear();
-    },
+    closeEvents: closeAllEvents,
   };
 }

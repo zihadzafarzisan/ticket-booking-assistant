@@ -142,11 +142,7 @@ function isAvailable(seat: Seat, config: BlockDetectionConfig): boolean {
 
   // Check category preferences if enabled
   if (config.respectCategories && config.preferredCategories && seat.category) {
-    // Include preferred categories, include standard as fallback
-    if (
-      !config.preferredCategories.includes(seat.category) &&
-      seat.category !== "regular"
-    ) {
+    if (!config.preferredCategories.includes(seat.category)) {
       return false;
     }
   }
@@ -163,6 +159,10 @@ function isContiguous(
   config: BlockDetectionConfig,
 ): boolean {
   if (seat1.aisle || seat2.aisle || seat1.section !== seat2.section) {
+    return false;
+  }
+
+  if (config.respectCategories && seat1.category !== seat2.category) {
     return false;
   }
 
@@ -193,17 +193,20 @@ function isContiguous(
     return true;
   }
 
-  // Check visual coordinates if available
+  // Check visual coordinates only when seats are on the same horizontal band
+  // and have pixel-scale coordinates with a bounded gap (avoid merging column-index maps).
   if (
     seat1.x !== undefined &&
     seat1.y !== undefined &&
     seat2.x !== undefined &&
-    seat2.y !== undefined
+    seat2.y !== undefined &&
+    Math.abs(seat2.number - seat1.number) <= 2 &&
+    Math.abs(seat2.y - seat1.y) < 15 &&
+    Math.abs(seat2.x - seat1.x) >= 15
   ) {
     const distance = Math.sqrt(
       Math.pow(seat2.x - seat1.x, 2) + Math.pow(seat2.y - seat1.y, 2),
     );
-    // Assume seats are ~40px apart in visual representation
     return distance < 50;
   }
 
@@ -242,23 +245,43 @@ export function tierBlocks(blocks: SeatBlock[]): {
  * Prefers the center of the block
  */
 export function selectOptimalSeats(block: SeatBlock, count: number): Seat[] {
-  const available = block.seats.filter((s) => s.status === "available");
+  if (count <= 0) return [];
+  // Extract contiguous runs of strictly "available" seats so an intermediate
+  // "selected" seat never splits the chosen group into non-contiguous seats.
+  const runs: Seat[][] = [];
+  let current: Seat[] = [];
+  for (const seat of block.seats) {
+    if (seat.status === "available") {
+      current.push(seat);
+    } else if (current.length > 0) {
+      runs.push(current);
+      current = [];
+    }
+  }
+  if (current.length > 0) runs.push(current);
+  if (!runs.length) return [];
 
-  if (available.length <= count) {
-    return [...available];
+  const sufficient = runs.filter((run) => run.length >= count);
+  const chosenRun =
+    sufficient.length > 0
+      ? sufficient.sort((a, b) => b.length - a.length)[0]
+      : runs.sort((a, b) => b.length - a.length)[0];
+
+  if (chosenRun.length <= count) {
+    return [...chosenRun];
   }
 
-  // Find the center of the block
-  const centerIndex = Math.floor(available.length / 2);
+  // Find the center of the chosen contiguous run
+  const centerIndex = Math.floor(chosenRun.length / 2);
 
   // Select seats centered around the middle, with boundary clamping
   let startIndex = centerIndex - Math.floor(count / 2);
   if (startIndex < 0) startIndex = 0;
-  if (startIndex + count > available.length) {
-    startIndex = Math.max(0, available.length - count);
+  if (startIndex + count > chosenRun.length) {
+    startIndex = Math.max(0, chosenRun.length - count);
   }
 
-  return available.slice(startIndex, startIndex + count);
+  return chosenRun.slice(startIndex, startIndex + count);
 }
 
 /**

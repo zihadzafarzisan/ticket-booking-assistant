@@ -150,11 +150,37 @@ function deriveStage(
   };
 }
 
+function NextCheckLabel({
+  nextCheckAt,
+  isBotActive,
+  lastCheckAt,
+}: {
+  nextCheckAt?: string;
+  isBotActive: boolean;
+  lastCheckAt?: string;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!nextCheckAt || !isBotActive) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [nextCheckAt, isBotActive]);
+
+  if (nextCheckAt && isBotActive) {
+    const secs = Math.max(0, Math.ceil((Date.parse(nextCheckAt) - now) / 1000));
+    return <>Next check in {secs}s</>;
+  }
+  if (lastCheckAt) {
+    return <>Last {formatClockTime(lastCheckAt)}</>;
+  }
+  return <>Waiting to start</>;
+}
+
 export default function DemoTestWindow({
   sandbox,
   activeTask,
   connected,
-  clock,
   onSandboxUpdate,
   onRefreshState,
   onStopTask,
@@ -164,7 +190,6 @@ export default function DemoTestWindow({
   sandbox?: DemoSandboxState;
   activeTask?: ExtendedBotTask;
   connected: boolean;
-  clock: number;
   onSandboxUpdate: (next: DemoSandboxState) => void;
   onRefreshState: () => Promise<void>;
   onStopTask: (taskId: string) => Promise<void>;
@@ -197,7 +222,11 @@ export default function DemoTestWindow({
   }, [sandbox]);
 
   const rows = sandbox?.rows?.length ? sandbox.rows : DEFAULT_ROWS;
-  const seatsPerRow = sandbox?.seatsPerRow || 10;
+  const seatsPerRow = sandbox?.seatsPerRow || 12;
+  const pickerCols = useMemo(
+    () => Array.from({ length: seatsPerRow }, (_, i) => i + 1),
+    [seatsPerRow],
+  );
   const isBotActive = Boolean(
     activeTask && RUNNING_STATUSES.has(activeTask.status),
   );
@@ -266,11 +295,6 @@ export default function DemoTestWindow({
     return [];
   }, [sandbox?.bookedSeats, sandbox?.selectedSeats, activeTask?.results]);
 
-  const nextCheckSeconds =
-    activeTask?.nextCheckAt && isBotActive
-      ? Math.max(0, Math.ceil((Date.parse(activeTask.nextCheckAt) - clock) / 1000))
-      : undefined;
-
   const toggleRow = (row: string) => {
     setAllowedRows((prev) =>
       prev.includes(row) ? prev.filter((r) => r !== row) : [...prev, row],
@@ -298,10 +322,11 @@ export default function DemoTestWindow({
   };
 
   const handleTargetSeatsChange = (seats: string[]) => {
-    setTargetSeats(seats);
-    if (seats.length > 0) {
-      setRequiredSeats(seats.length);
-      setSeatCountText(String(seats.length));
+    const capped = seats.slice(0, 10);
+    setTargetSeats(capped);
+    if (capped.length > 0) {
+      setRequiredSeats(capped.length);
+      setSeatCountText(String(capped.length));
     } else {
       setExactSeatsOnly(false);
     }
@@ -344,6 +369,7 @@ export default function DemoTestWindow({
         sandbox: DemoSandboxState;
       }>("/demo-sandbox/start-bot", {
         movieTitle: cleanedTitle,
+        occupiedSeats: parsedOccupied,
         requiredSeats,
         allowedRows,
         targetSeats,
@@ -523,9 +549,15 @@ export default function DemoTestWindow({
           </button>
 
           <a
-            className="button secondary demo-dark-secondary"
+            className={`button secondary demo-dark-secondary ${
+              !sandbox?.pageUrl ? "is-disabled" : ""
+            }`}
             data-testid="demo-open-cinema-link"
-            href={sandbox?.pageUrl || "/demo-cinema"}
+            href={sandbox?.pageUrl || undefined}
+            aria-disabled={!sandbox?.pageUrl}
+            onClick={(e) => {
+              if (!sandbox?.pageUrl) e.preventDefault();
+            }}
             target="_blank"
             rel="noopener noreferrer"
           >
@@ -668,6 +700,9 @@ export default function DemoTestWindow({
               refreshBrowserPage={false}
               showRefreshToggle={false}
               requiredSeats={requiredSeats}
+              rows={rows}
+              cols={pickerCols}
+              maxSeats={10}
               onTargetSeatsChange={handleTargetSeatsChange}
               onExactSeatsOnlyChange={handleExactSeatsOnlyChange}
               onRefreshBrowserPageChange={() => {}}
@@ -725,11 +760,11 @@ export default function DemoTestWindow({
                 <span>CHECKS</span>
                 <strong>Check #{activeTask?.checks ?? 0}</strong>
                 <small>
-                  {nextCheckSeconds !== undefined
-                    ? `Next check in ${nextCheckSeconds}s`
-                    : activeTask?.lastCheckAt
-                      ? `Last ${formatClockTime(activeTask.lastCheckAt)}`
-                      : "Waiting to start"}
+                  <NextCheckLabel
+                    nextCheckAt={activeTask?.nextCheckAt}
+                    isBotActive={isBotActive}
+                    lastCheckAt={activeTask?.lastCheckAt}
+                  />
                 </small>
               </div>
               <div className="demo-metric-box">

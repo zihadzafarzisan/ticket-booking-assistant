@@ -96,6 +96,20 @@ export function createSeatBlock(
   section?: string,
   rowBounds?: { min: number; max: number },
 ): SeatBlock {
+  if (!seats.length) {
+    return {
+      id: `${row}-empty`,
+      row,
+      section,
+      seats: [],
+      startSeat: "",
+      endSeat: "",
+      capacity: 0,
+      availableCount: 0,
+      centerScore: 0,
+      meetsRequirement: false,
+    };
+  }
   const sortedSeats = [...seats].sort((a, b) => a.number - b.number);
   const capacity = sortedSeats.length;
   const availableCount = sortedSeats.filter(

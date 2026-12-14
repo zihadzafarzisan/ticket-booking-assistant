@@ -9,7 +9,10 @@ async function startIsolatedDemoBot() {
   process.env.BOT_EMBEDDED = "1";
   process.env.BOT_HEADLESS = "1";
   process.env.BOT_NO_NOTIFY = "1";
-  const { startBot } = await import("../../bot/dist/index.js");
+  const distEntry: string = "../../bot/dist/index.js";
+  const { startBot } = (await import(
+    distEntry
+  )) as typeof import("../../bot/src/index");
   const root = resolve(".bot-test-data");
   await mkdir(root, { recursive: true });
   const dataDirectory = await mkdtemp(resolve(root, "demo-window-e2e-"));

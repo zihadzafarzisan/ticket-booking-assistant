@@ -67,7 +67,8 @@ export function AutoBookedView({
         <div className="multi-locations-list">
           {multiBookings.map((b, idx) => {
             const show = b.result.showtime;
-            const price = show.price * requiredSeats;
+            const seatCount = b.optimalSeatLabels.length || requiredSeats;
+            const price = show.price * seatCount;
             return (
               <div key={b.result.showtime.id + '-' + idx} className="multi-location-card">
                 <div className="card-top-row">
@@ -131,7 +132,8 @@ export function AutoBookedView({
 
   // Single booking view
   const { showtime, seatBlock } = result;
-  const totalPrice = showtime.price * requiredSeats;
+  const seatCount = optimalSeatLabels.length || requiredSeats;
+  const totalPrice = showtime.price * seatCount;
 
   return (
     <div className="auto-booked-view">

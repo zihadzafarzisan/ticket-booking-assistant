@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [int]$Port = $(if ($env:BOT_PORT) { [int]$env:BOT_PORT } else { 4317 }),
+    [ValidateRange(1, 65535)]
+    [int]$Port = $(if ($env:BOT_PORT -and $env:BOT_PORT -match '^\d+$') { [int]$env:BOT_PORT } else { 4317 }),
     [switch]$Rebuild,
     [switch]$NoBrowser
 )
@@ -8,9 +9,14 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
 
-$Host.UI.RawUI.WindowTitle = "Cinebot - Bot & Web Dashboard"
+try {
+    $Host.UI.RawUI.WindowTitle = "Cinebot - Bot & Web Dashboard"
+} catch {
+    # Non-interactive hosts may not expose RawUI.WindowTitle
+}
 $env:BOT_PORT = "$Port"
 $dashboardUrl = "http://127.0.0.1:$Port"
+$env:CINEBOT_DASHBOARD_URL = $dashboardUrl
 
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host "  Cinebot - Star Cineplex 2s Drop Sniper & Terminal Monitor" -ForegroundColor Cyan
@@ -70,7 +76,7 @@ Write-Host "[INFO] Press Ctrl+C in this terminal to stop the bot cleanly." -Fore
 Write-Host ""
 
 if (-not $NoBrowser -and $env:CINEBOT_NO_BROWSER -ne "1") {
-    $opener = "`$u='$dashboardUrl'; for(`$i=0;`$i -lt 40;`$i++){ try { `$r=Invoke-WebRequest -UseBasicParsing -Uri (`$u + '/api/state') -TimeoutSec 1; if(`$r.StatusCode -eq 200){ Start-Process `$u; break } } catch {}; Start-Sleep -Milliseconds 300 }"
+    $opener = '$u=$env:CINEBOT_DASHBOARD_URL; for($i=0;$i -lt 40;$i++){ try { $r=Invoke-WebRequest -UseBasicParsing -Uri ($u + "/api/state") -TimeoutSec 1; if($r.StatusCode -eq 200){ Start-Process $u; break } } catch {}; Start-Sleep -Milliseconds 300 }'
     Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile", "-WindowStyle", "Hidden", "-Command", $opener) | Out-Null
 }
 

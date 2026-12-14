@@ -3,7 +3,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { rankResults, scoreResult, DEFAULT_WEIGHTS } from '../scorer';
-import { Showtime, ScreenType, matchesLocation } from '../../../types/cinema';
+import { Showtime, matchesLocation } from '../../../types/cinema';
 import { SeatBlock } from '../../../types/seat';
 
 function createShowtime(overrides: Partial<Showtime> = {}): Showtime {

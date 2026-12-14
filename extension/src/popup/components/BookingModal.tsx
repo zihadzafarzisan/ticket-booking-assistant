@@ -5,7 +5,7 @@
  * and user-assisted checkout handoff for secure payment.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { RankedResult, ReserveResponse } from '../../background/service-worker';
 import { selectOptimalSeats } from '../../algorithms/seat-block/index';
 
@@ -39,27 +39,25 @@ export function BookingModal({
     return selectOptimalSeats(seatBlock, requiredSeats);
   }, [seatBlock, requiredSeats]);
 
+  const startedKeyRef = useRef<string | null>(null);
+
   useEffect(() => {
     let isCancelled = false;
+    const runKey = `${showtime.id}:${seatBlock.id}:${requiredSeats}`;
+    if (startedKeyRef.current === runKey) {
+      return () => {
+        isCancelled = true;
+      };
+    }
+    startedKeyRef.current = runKey;
 
-    async function executeReservationFlow() {
-      // Step 1: Recheck availability
-      setStep1Status('active');
-      await new Promise(r => setTimeout(r, 600));
-      if (isCancelled) return;
-      setStep1Status('completed');
+    const labels = optimal.map(s => s.label);
+    setAssignedSeatLabels(labels);
+    setStep1Status('active');
+    setStep2Status('active');
+    setStep3Status('active');
 
-      // Step 2: Assign optimal center seats from maximal block
-      setStep2Status('active');
-      const labels = optimal.map(s => s.label);
-      setAssignedSeatLabels(labels);
-      await new Promise(r => setTimeout(r, 500));
-      if (isCancelled) return;
-      setStep2Status('completed');
-
-      // Step 3: Trigger reservation via service worker
-      setStep3Status('active');
-
+    try {
       chrome.runtime.sendMessage(
         {
           type: 'RECHECK_AND_RESERVE',
@@ -71,8 +69,19 @@ export function BookingModal({
         },
         (response: ReserveResponse) => {
           if (isCancelled) return;
+          if (chrome.runtime.lastError) {
+            setStep1Status('error');
+            setStep2Status('error');
+            setStep3Status('error');
+            setErrorMessage(
+              chrome.runtime.lastError.message || 'Unable to reach extension service worker.'
+            );
+            return;
+          }
 
           if (response && response.success) {
+            setStep1Status('completed');
+            setStep2Status('completed');
             setStep3Status('completed');
             setStep4Status('active');
             if (response.seatLabels) {
@@ -82,14 +91,18 @@ export function BookingModal({
               setBookingUrl(response.bookingUrl);
             }
           } else {
+            setStep1Status('error');
+            setStep2Status('completed');
             setStep3Status('error');
             setErrorMessage(response?.error || 'Unable to reserve seats at this time.');
           }
         }
       );
+    } catch (err) {
+      setStep1Status('error');
+      setStep3Status('error');
+      setErrorMessage((err as Error).message || 'Unable to reserve seats at this time.');
     }
-
-    executeReservationFlow();
 
     return () => {
       isCancelled = true;

@@ -234,7 +234,26 @@ it("serves browser settings and routes connect/open to the regular-browser integ
         })
       ).status,
     ).toBe(409);
+    // Active awaiting_payment task must also block browser disconnect
+    mockTasks = [{ status: "awaiting_payment" }];
+    expect(
+      (
+        await post("/api/settings/browser", {
+          endpoint: "http://127.0.0.1:9222",
+        })
+      ).status,
+    ).toBe(409);
     expect(browser.close).not.toHaveBeenCalled();
+    // Non-object JSON body must return 400 (never TypeError 500)
+    const nullBodyRes = await fetch(url + "/api/settings/browser", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-ticket-bot": "dashboard",
+      },
+      body: "null",
+    });
+    expect(nullBodyRes.status).toBe(400);
     // Monitoring without browser refresh does not hold an active browser page
     mockTasks = [
       { status: "monitoring", input: { refreshBrowserPage: false } },

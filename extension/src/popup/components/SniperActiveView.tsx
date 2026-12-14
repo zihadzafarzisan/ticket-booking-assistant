@@ -102,7 +102,12 @@ export function SniperActiveView({
         <span>Preferences:</span>
         <span className="spec-tag">Row: {config.preferredRow || 'Center'}</span>
         <span className="spec-tag">Tier: {config.preferredCategory || 'Any'}</span>
-        <span className="spec-tag">Time: {config.preferredTime || 'Any'}</span>
+        <span className="spec-tag">
+          Time:{' '}
+          {config.preferredTimes && config.preferredTimes.length > 0
+            ? config.preferredTimes.join(', ')
+            : config.preferredTime || 'Any'}
+        </span>
       </div>
 
       {/* Live Log Console */}

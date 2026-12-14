@@ -1,5 +1,6 @@
 import { test, expect, chromium } from "@playwright/test";
-import { createServer, connect, type Socket } from "node:net";
+import { createServer, connect } from "node:net";
+import type { Duplex } from "node:stream";
 import { createServer as createHttpServer } from "node:http";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { resolve, sep } from "node:path";
@@ -20,7 +21,7 @@ test("connects once through Chrome-style 404 discovery and a delayed approval ha
     resolve(root, "test-owner"),
     { headless: true, args: [`--remote-debugging-port=${upstreamPort}`] },
   );
-  const sockets = new Set<Socket>();
+  const sockets = new Set<Duplex>();
   let connections = 0;
   const gateway = createHttpServer((_request, response) => {
     response.writeHead(404);

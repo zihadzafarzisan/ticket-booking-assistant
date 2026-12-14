@@ -1,7 +1,13 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { isIP } from "node:net";
 import { dirname } from "node:path";
 import type { BotTask, NotifierStatus, Snapshot } from "./contracts";
+import {
+  getDefaultSecretProtector,
+  type SecretProtector,
+} from "./credentials";
 
 export type NotificationKind =
   | "seats_found"
@@ -65,6 +71,7 @@ export interface BotNotifierOptions {
   fetchImpl?: FetchLike;
   onDispatch?: (result: NotificationResult) => void;
   now?: () => Date;
+  protector?: SecretProtector | null;
 }
 
 const DEFAULT_CONFIG: NotifierConfig = {
@@ -83,7 +90,55 @@ const BLOCKED_WEBHOOK_HOSTS = new Set([
   "0.0.0.0",
   "169.254.169.254",
   "metadata.google.internal",
+  "metadata.goog",
 ]);
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+function isPrivateOrReservedIpv6(ip: string): boolean {
+  const norm = ip.toLowerCase();
+  if (norm === "::" || norm === "::1") return true;
+  // Expand or detect all-zero / loopback forms like 0:0:0:0:0:0:0:1
+  if (/^(0+:){6,7}0*1?$/.test(norm)) return true;
+  // IPv4-mapped IPv6 addresses: ::ffff:a.b.c.d or ::ffff:XXXX:YYYY
+  const mappedDotted = norm.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mappedDotted) return isPrivateOrReservedIpv4(mappedDotted[1]);
+  const mappedHex = norm.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    return isPrivateOrReservedIpv4(
+      `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`,
+    );
+  }
+  const firstGroup = norm.split(":")[0];
+  if (firstGroup) {
+    const val = parseInt(firstGroup, 16);
+    if (!Number.isNaN(val)) {
+      // fc00::/7 ULA, fe80::/10 link-local, fec0::/10 site-local, ff00::/8 multicast
+      if ((val & 0xfe00) === 0xfc00) return true;
+      if ((val & 0xffc0) === 0xfe80) return true;
+      if ((val & 0xffc0) === 0xfec0) return true;
+      if ((val & 0xff00) === 0xff00) return true;
+    }
+  }
+  return false;
+}
 
 export function validateWebhookUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -100,18 +155,27 @@ export function validateWebhookUrl(raw: string): string {
   if (parsed.username || parsed.password) {
     throw new Error("Webhook URL cannot contain embedded credentials.");
   }
-  const host = parsed.hostname.toLowerCase();
+  const rawHost = parsed.hostname.toLowerCase();
+  const host =
+    rawHost.startsWith("[") && rawHost.endsWith("]")
+      ? rawHost.slice(1, -1)
+      : rawHost;
+  const ipVersion = isIP(host);
   if (
     BLOCKED_WEBHOOK_HOSTS.has(host) ||
+    host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
-    /^10\./.test(host) ||
-    /^192\.168\./.test(host) ||
-    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    (ipVersion === 4 && isPrivateOrReservedIpv4(host)) ||
+    (ipVersion === 6 && isPrivateOrReservedIpv6(host))
   ) {
     throw new Error("Webhook URL must point to a public HTTPS endpoint.");
   }
   return parsed.href;
+}
+
+function redactTelegramSecrets(message: string): string {
+  return message.replace(/bot[^/\s?#]+/gi, "bot[REDACTED]");
 }
 
 function defaultRunCommand(
@@ -204,6 +268,7 @@ try {
 
 interface TrackedNotifyState {
   seatsFoundKey?: string;
+  lastSeatsFoundAt?: number;
   reservedKey?: string;
   attentionKey?: string;
 }
@@ -232,6 +297,8 @@ export class BotNotifier {
   private readonly fetchImpl: FetchLike;
   private readonly onDispatch?: (result: NotificationResult) => void;
   private readonly now: () => Date;
+  private readonly protector?: SecretProtector;
+  private persistQueue: Promise<void> = Promise.resolve();
   private initialized = false;
   private tracked = new Map<string, TrackedNotifyState>();
   private lastSentAt?: string;
@@ -250,6 +317,10 @@ export class BotNotifier {
     this.fetchImpl = options.fetchImpl ?? ((url, init) => fetch(url, init));
     this.onDispatch = options.onDispatch;
     this.now = options.now ?? (() => new Date());
+    this.protector =
+      options.protector === null
+        ? undefined
+        : (options.protector ?? getDefaultSecretProtector());
 
     // Optional environment defaults before loading saved file
     if (process.env.BOT_WEBHOOK_URL) {
@@ -276,19 +347,38 @@ export class BotNotifier {
     }
     const parsed = JSON.parse(raw) as Partial<NotifierConfig> & {
       version?: number;
+      protectedSecrets?: string;
     };
     if (parsed && typeof parsed === "object") {
       if (typeof parsed.enabled === "boolean") this.config.enabled = parsed.enabled;
       if (typeof parsed.desktop === "boolean") this.config.desktop = parsed.desktop;
       if (typeof parsed.sound === "boolean") this.config.sound = parsed.sound;
-      if (typeof parsed.webhookUrl === "string" && parsed.webhookUrl.trim()) {
-        this.config.webhookUrl = validateWebhookUrl(parsed.webhookUrl);
-      }
-      if (typeof parsed.telegramBotToken === "string") {
-        this.config.telegramBotToken = parsed.telegramBotToken.trim();
-      }
       if (typeof parsed.telegramChatId === "string") {
         this.config.telegramChatId = parsed.telegramChatId.trim();
+      }
+      if (typeof parsed.protectedSecrets === "string" && parsed.protectedSecrets) {
+        if (!this.protector) {
+          throw new Error(
+            "Saved notifier secrets require Windows credential protection.",
+          );
+        }
+        const unlocked = JSON.parse(
+          await this.protector.unprotect(parsed.protectedSecrets),
+        ) as { webhookUrl?: string; telegramBotToken?: string };
+        if (typeof unlocked.webhookUrl === "string" && unlocked.webhookUrl.trim()) {
+          this.config.webhookUrl = validateWebhookUrl(unlocked.webhookUrl);
+        }
+        if (typeof unlocked.telegramBotToken === "string") {
+          this.config.telegramBotToken = unlocked.telegramBotToken.trim();
+        }
+      } else {
+        // Seamless backward-compatible load of legacy plaintext notifier.json
+        if (typeof parsed.webhookUrl === "string" && parsed.webhookUrl.trim()) {
+          this.config.webhookUrl = validateWebhookUrl(parsed.webhookUrl);
+        }
+        if (typeof parsed.telegramBotToken === "string") {
+          this.config.telegramBotToken = parsed.telegramBotToken.trim();
+        }
       }
     }
   }
@@ -376,16 +466,64 @@ export class BotNotifier {
     return this.status();
   }
 
-  private async persist() {
-    if (!this.filename) return;
-    await mkdir(dirname(this.filename), { recursive: true });
-    const temp = `${this.filename}.tmp`;
-    await writeFile(
-      temp,
-      JSON.stringify({ version: 1, ...this.config }, null, 2),
-      "utf8",
-    );
-    await rename(temp, this.filename);
+  private persist(): Promise<void> {
+    if (!this.filename) return Promise.resolve();
+    const filename = this.filename;
+    const snapshot = { ...this.config };
+    const run = this.persistQueue
+      .catch(() => {})
+      .then(async () => {
+        const record: Record<string, unknown> = {
+          version: 1,
+          enabled: snapshot.enabled,
+          desktop: snapshot.desktop,
+          sound: snapshot.sound,
+          telegramChatId: snapshot.telegramChatId,
+        };
+        if (this.protector) {
+          if (snapshot.webhookUrl || snapshot.telegramBotToken) {
+            record.protectedSecrets = await this.protector.protect(
+              JSON.stringify({
+                webhookUrl: snapshot.webhookUrl,
+                telegramBotToken: snapshot.telegramBotToken,
+              }),
+            );
+          }
+        } else {
+          record.webhookUrl = snapshot.webhookUrl;
+          record.telegramBotToken = snapshot.telegramBotToken;
+        }
+        await mkdir(dirname(filename), { recursive: true });
+        const temp = `${filename}.${process.pid}.${randomUUID()}.tmp`;
+        try {
+          const fh = await open(temp, "w", 0o600);
+          try {
+            await fh.writeFile(JSON.stringify(record, null, 2), "utf8");
+            await fh.sync();
+          } finally {
+            await fh.close();
+          }
+          for (let attempt = 0; attempt < 4; attempt++) {
+            try {
+              await rename(temp, filename);
+              return;
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException).code;
+              if (
+                attempt === 3 ||
+                (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")
+              )
+                throw error;
+              await new Promise((done) => setTimeout(done, 40 * (attempt + 1)));
+            }
+          }
+        } catch (error) {
+          await rm(temp, { force: true }).catch(() => {});
+          throw error;
+        }
+      });
+    this.persistQueue = run.catch(() => {});
+    return run;
   }
 
   handleSnapshot(snapshot: Snapshot) {
@@ -406,6 +544,7 @@ export class BotNotifier {
       // Reset deduplication when task is queued/stopped so a resumed run notifies again.
       if (task.status === "queued" || task.status === "stopped") {
         prev.seatsFoundKey = undefined;
+        prev.lastSeatsFoundAt = undefined;
         prev.reservedKey = undefined;
         prev.attentionKey = undefined;
         continue;
@@ -423,9 +562,16 @@ export class BotNotifier {
         (task.results.length > 0 &&
           !["stopped", "completed", "error"].includes(task.status));
       if (hasFoundSeats) {
-        const foundKey = `${task.dropDetectedAt || task.results[0]?.key || "found"}`;
-        if (prev.seatsFoundKey !== foundKey) {
+        const showKey = task.results[0]?.showtime.id || task.results[0]?.key || "found";
+        const foundKey = `${showKey}:${task.dropDetectedAt || "found"}`;
+        const nowMs = this.now().getTime();
+        const withinRetryCooldown =
+          prev.seatsFoundKey?.startsWith(`${showKey}:`) &&
+          prev.lastSeatsFoundAt !== undefined &&
+          nowMs - prev.lastSeatsFoundAt < 60_000;
+        if (prev.seatsFoundKey !== foundKey && !withinRetryCooldown) {
           prev.seatsFoundKey = foundKey;
+          prev.lastSeatsFoundAt = nowMs;
           const where = showInfo ? ` (${showInfo})` : "";
           void this.notify({
             kind: "seats_found",
@@ -440,7 +586,7 @@ export class BotNotifier {
             showInfo,
             url: task.results[0]?.showtime.bookingUrl,
             timestamp: this.now().toISOString(),
-          });
+          }).catch(() => {});
         }
       }
 
@@ -464,7 +610,7 @@ export class BotNotifier {
             showInfo,
             url: handoff?.url,
             timestamp: this.now().toISOString(),
-          });
+          }).catch(() => {});
         }
       }
 
@@ -484,7 +630,7 @@ export class BotNotifier {
               showInfo,
               url: handoff.url,
               timestamp: this.now().toISOString(),
-            });
+            }).catch(() => {});
           }
         }
       }
@@ -498,7 +644,9 @@ export class BotNotifier {
   private captureBaseline(task: BotTask): TrackedNotifyState {
     const state: TrackedNotifyState = {};
     if (task.dropDetectedAt || task.results.length > 0) {
-      state.seatsFoundKey = `${task.dropDetectedAt || task.results[0]?.key || "found"}`;
+      const showKey = task.results[0]?.showtime.id || task.results[0]?.key || "found";
+      state.seatsFoundKey = `${showKey}:${task.dropDetectedAt || "found"}`;
+      state.lastSeatsFoundAt = this.now().getTime();
     }
     if (task.status === "awaiting_payment") {
       const handoff = task.results.find(
@@ -589,7 +737,9 @@ export class BotNotifier {
             channels.push("telegram");
           })
           .catch((error) => {
-            errors.push(`telegram: ${(error as Error).message}`);
+            errors.push(
+              `telegram: ${redactTelegramSecrets((error as Error).message)}`,
+            );
           }),
       );
     }
@@ -607,7 +757,11 @@ export class BotNotifier {
       errors,
       payload,
     };
-    this.onDispatch?.(result);
+    try {
+      this.onDispatch?.(result);
+    } catch {
+      /* ignore dispatch observer errors */
+    }
     return result;
   }
 
@@ -628,7 +782,7 @@ export class BotNotifier {
       ]);
       return;
     }
-    await this.runCommand("notify-send", [payload.title, payload.message]);
+    await this.runCommand("notify-send", ["--", payload.title, payload.message]);
   }
 
   private async sendSound(payload: NotificationPayload) {
@@ -677,6 +831,7 @@ export class BotNotifier {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
+        redirect: "error",
         signal: controller.signal,
       });
       if (!response.ok) {

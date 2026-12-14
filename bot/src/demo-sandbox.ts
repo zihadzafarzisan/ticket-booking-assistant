@@ -136,7 +136,15 @@ export class DemoSandboxService {
     return `${normalizeBaseUrl(baseUrl || this.baseUrl)}/demo-cinema/checkout`;
   }
 
+  private ensureCurrentDate() {
+    const today = todayDhaka();
+    if (this.date < today) {
+      this.date = today;
+    }
+  }
+
   snapshot(baseUrl?: string): DemoSandboxState {
+    this.ensureCurrentDate();
     const occupiedSet = new Set(this.occupiedSeats);
     const selectedSet = new Set(this.selectedSeats);
     const bookedSet = new Set(this.bookedSeats);
@@ -308,6 +316,7 @@ export class DemoSandboxService {
   }
 
   getShowtime(baseUrl?: string): Showtime | undefined {
+    this.ensureCurrentDate();
     if (!this.released) return undefined;
     const totalSeats = this.rows.length * this.seatsPerRow;
     const unavailableCount = new Set([

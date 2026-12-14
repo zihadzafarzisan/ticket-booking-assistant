@@ -2,7 +2,7 @@
  * Tests for Seat Drop Sniper Engine & Date Utilities
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { SniperEngine } from '../sniper-engine';
 import { normalizeToIsoDate, formatDateDisplay, formatCountdown } from '../../utils/date';
 import { CinemaAdapter, adapterRegistry } from '../../adapters/base-adapter';

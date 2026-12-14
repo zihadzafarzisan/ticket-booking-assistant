@@ -5,10 +5,16 @@ import {
   progressiveFallbackRows,
 } from "./discovery";
 import {
+  DEFAULT_WEIGHTS,
   DemoAdapter,
   StarCineplexAdapter,
+  createSeatBlock,
   detectSeatBlocks,
+  matchesLocation,
   rankResults,
+  scoreResult,
+  selectOptimalSeats,
+  type Seat,
   type SeatMap,
   type Showtime,
 } from "../../packages/core/src";
@@ -599,5 +605,81 @@ describe("standalone discovery", () => {
         allowRowFallback: false,
       }),
     ).toEqual([]);
+  });
+
+  it("matches Chattogram branches strictly by venueId, preserves VIP blocks in mixed rows, and avoids split seats in selectOptimalSeats", () => {
+    const finlayShow = {
+      venueId: "ec41bb92-83ea-4eeb-939f-67b1c6ab51bd",
+      cinema: {
+        id: "star-cineplex",
+        name: "Star Cineplex (Finlay Square, Chattogram)",
+        location: "Chattogram",
+      },
+    } as Showtime;
+    expect(matchesLocation(finlayShow, ["chattogram-bali"])).toBe(false);
+    expect(matchesLocation(finlayShow, ["chattogram-finlay"])).toBe(true);
+
+    // Mixed VIP + Regular row must preserve both VIP blocks instead of merging & discarding
+    const mixedSeats: Seat[] = [
+      { id: "E1", row: "E", number: 1, label: "E1", status: "available", category: "vip" },
+      { id: "E2", row: "E", number: 2, label: "E2", status: "available", category: "vip" },
+      { id: "E3", row: "E", number: 3, label: "E3", status: "available", category: "regular" },
+      { id: "E4", row: "E", number: 4, label: "E4", status: "available", category: "vip" },
+      { id: "E5", row: "E", number: 5, label: "E5", status: "available", category: "vip" },
+    ];
+    const mixedMap: SeatMap = {
+      rows: new Map([["E", mixedSeats]]),
+      blocks: [],
+      cinemaId: "star-cineplex",
+      movieId: "m1",
+      showtimeId: "s1",
+      hallName: "Hall 1",
+      screenType: "2d",
+      totalSeats: 5,
+      availableSeats: 5,
+      fetchedAt: new Date(),
+    };
+    const vipBlocks = eligibleBlocks(mixedMap, {
+      ...input(),
+      allowedRows: ["E"],
+      requiredSeats: 2,
+      preferredCategory: "vip",
+      exactSeatsOnly: false,
+    });
+    expect(vipBlocks).toHaveLength(2);
+
+    // selectOptimalSeats must return a contiguous run even if a "selected" seat splits the block
+    const splitBlock = createSeatBlock("E", [
+      { id: "E1", row: "E", number: 1, label: "E1", status: "available" },
+      { id: "E2", row: "E", number: 2, label: "E2", status: "selected" },
+      { id: "E3", row: "E", number: 3, label: "E3", status: "available" },
+      { id: "E4", row: "E", number: 4, label: "E4", status: "available" },
+    ]);
+    expect(selectOptimalSeats(splitBlock, 2).map((s) => s.label)).toEqual([
+      "E3",
+      "E4",
+    ]);
+
+    // Progressive fallback rows keep positive seatQualityScore when allowRowFallback is enabled
+    const fallbackScore = scoreResult(
+      {
+        ...finlayShow,
+        id: "s1",
+        movie: { id: "m1", title: "Film" },
+        hall: { id: "h1", name: "Hall 1", screenType: "2d", capacity: 40 },
+        date: "2099-12-01",
+        time: "19:00",
+        screenType: "2d",
+        price: 500,
+        currency: "BDT",
+        availableSeats: 10,
+        totalSeats: 40,
+        bookingUrl: "https://kichole.com/shows/s1/seats",
+      },
+      createSeatBlock("F", mixedSeats.slice(0, 2)),
+      DEFAULT_WEIGHTS,
+      { allowedRows: ["E"], allowRowFallback: true },
+    );
+    expect(fallbackScore.seatQualityScore).toBeGreaterThan(0);
   });
 });

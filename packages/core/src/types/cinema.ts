@@ -158,7 +158,7 @@ export const STAR_CINEPLEX_LOCATIONS: CinemaLocation[] = [
     name: "Bali Arcade, Chattogram",
     shortName: "Bali Arcade (CTG)",
     city: "Chattogram",
-    keywords: ["bali arcade", "chattogram", "chittagong"],
+    keywords: ["bali arcade", "bali"],
   },
   {
     id: "chattogram-finlay",
@@ -191,8 +191,18 @@ export function matchesLocation(
   const cinemaText =
     `${showtime.cinema.name} ${showtime.cinema.location} ${showtime.cinema.address || ""}`.toLowerCase();
   const venueId = showtime.venueId;
+  const knownVenueLoc = venueId
+    ? STAR_CINEPLEX_LOCATIONS.find((l) => l.venueId === venueId)
+    : undefined;
 
   for (const locId of locationIds) {
+    if (knownVenueLoc) {
+      if (locId === knownVenueLoc.id || locId === knownVenueLoc.venueId) {
+        return true;
+      }
+      continue;
+    }
+
     const loc = STAR_CINEPLEX_LOCATIONS.find((l) => l.id === locId);
     if (!loc) {
       if (venueId && venueId === locId) return true;
@@ -238,7 +248,20 @@ export function getShowtimeLocationId(showtime: Showtime): string {
  * Convert time string to comparable value
  */
 export function timeToNumber(time: string): number {
-  const [hours, minutes] = time.split(":").map(Number);
+  if (!time || typeof time !== "string") return Number.NaN;
+  const [hoursStr, minutesStr] = time.split(":");
+  const hours = Number(hoursStr);
+  const minutes = Number(minutesStr);
+  if (
+    !Number.isFinite(hours) ||
+    !Number.isFinite(minutes) ||
+    hours < 0 ||
+    hours > 23 ||
+    minutes < 0 ||
+    minutes > 59
+  ) {
+    return Number.NaN;
+  }
   return hours * 60 + minutes;
 }
 
@@ -253,13 +276,16 @@ export function matchesFilters(
 
   if (filters.timeRange) {
     const showtimeMinutes = timeToNumber(showtime.time);
+    if (!Number.isFinite(showtimeMinutes)) return false;
     if (filters.timeRange.start) {
       const startMinutes = timeToNumber(filters.timeRange.start);
-      if (showtimeMinutes < startMinutes) return false;
+      if (Number.isFinite(startMinutes) && showtimeMinutes < startMinutes)
+        return false;
     }
     if (filters.timeRange.end) {
       const endMinutes = timeToNumber(filters.timeRange.end);
-      if (showtimeMinutes > endMinutes) return false;
+      if (Number.isFinite(endMinutes) && showtimeMinutes > endMinutes)
+        return false;
     }
   }
 

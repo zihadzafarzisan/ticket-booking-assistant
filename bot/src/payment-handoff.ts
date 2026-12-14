@@ -142,7 +142,7 @@ export async function openPaymentGateway(
       signal,
     );
     if (loginMessage) return { page, ready: false, message: loginMessage };
-    if (!/\/(checkout|payment)(\/|\?|$)/.test(new URL(page.url()).pathname))
+    if (!/\/(checkout|payment)(\/|\?|$)/i.test(new URL(page.url()).pathname))
       break;
     const controls = page
       .getByRole("button", { name: GATEWAY_CONTROL_PATTERN })
@@ -175,13 +175,27 @@ export async function openPaymentGateway(
       return { page, ready: false, message: postHydrateLogin };
 
     const control = controls.first();
-    if (!(await control.count()) || !(await control.isEnabled())) break;
-    const href = await control.getAttribute("href");
+    if (
+      !(await control.count().catch(() => 0)) ||
+      !(await control.isEnabled({ timeout: 2000 }).catch(() => false))
+    )
+      break;
+    const href = await control
+      .getAttribute("href", { timeout: 2000 })
+      .catch(() => null);
     if (href) {
-      const destination = new URL(href, page.url()).href;
+      let destination: string;
+      try {
+        destination = new URL(href, page.url()).href;
+      } catch {
+        break;
+      }
       if (!isCinemaUrl(destination) && !isPaymentGatewayUrl(destination)) break;
     }
-    const key = `${page.url()}:${await control.innerText()}`;
+    const labelText = await control
+      .innerText({ timeout: 2000 })
+      .catch(() => "");
+    const key = `${page.url()}:${labelText}`;
     if (visited.has(key)) break;
     visited.add(key);
     const before = page.url();
@@ -191,18 +205,10 @@ export async function openPaymentGateway(
     signal.throwIfAborted();
     try {
       await control.click({ timeout: 4000 });
-    } catch (clickError) {
+    } catch {
       signal.throwIfAborted();
-      if (/intercepts pointer events/i.test((clickError as Error).message)) {
-        try {
-          await control.evaluate((el) => (el as HTMLElement).click());
-        } catch {
-          signal.throwIfAborted();
-          break;
-        }
-      } else {
-        break;
-      }
+      // Never bypass visual occlusion (terms/error/CAPTCHA modals) with synthetic DOM clicks on payment controls.
+      break;
     }
     const opened = await popup;
     signal.throwIfAborted();

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { NotifierStatus } from "../../bot/src/contracts";
 import { api } from "./api";
 import { Icon } from "./icons";
@@ -21,6 +21,7 @@ export function NotifierSettings() {
   const [telegramChatId, setTelegramChatId] = useState("");
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState<{ text: string; error?: boolean }>();
+  const dirtyChatId = useRef(false);
 
   useEffect(() => {
     let active = true;
@@ -28,9 +29,20 @@ export function NotifierSettings() {
       .then((value) => {
         if (!active || !value.notifier) return;
         setStatus(value.notifier);
-        setTelegramChatId(value.notifier.telegramChatId || "");
+        if (!dirtyChatId.current) {
+          setTelegramChatId(value.notifier.telegramChatId || "");
+        }
       })
-      .catch(() => {});
+      .catch((error) => {
+        if (active) {
+          setNotice({
+            text:
+              (error as Error).message ||
+              "Could not load bot notification settings.",
+            error: true,
+          });
+        }
+      });
     return () => {
       active = false;
     };
@@ -40,16 +52,19 @@ export function NotifierSettings() {
     key: string,
     body: Record<string, unknown>,
     successText: string,
-  ) => {
+  ): Promise<boolean> => {
     setBusy(key);
     setNotice(undefined);
     try {
       const next = await api<NotifierStatus>("/settings/notifier", body);
       setStatus(next);
+      dirtyChatId.current = false;
       setTelegramChatId(next.telegramChatId || "");
       setNotice({ text: successText });
+      return true;
     } catch (error) {
       setNotice({ text: (error as Error).message, error: true });
+      return false;
     } finally {
       setBusy("");
     }
@@ -61,7 +76,9 @@ export function NotifierSettings() {
       "webhook",
       { webhookUrl },
       "Webhook saved. Cinebot will post an alert whenever seats are found.",
-    ).then(() => setWebhookUrl(""));
+    ).then((ok) => {
+      if (ok) setWebhookUrl("");
+    });
   };
 
   const saveTelegram = (event: FormEvent) => {
@@ -70,7 +87,9 @@ export function NotifierSettings() {
       "telegram",
       { telegramBotToken, telegramChatId },
       "Telegram bot saved. Cinebot will message you when seats are found.",
-    ).then(() => setTelegramBotToken(""));
+    ).then((ok) => {
+      if (ok) setTelegramBotToken("");
+    });
   };
 
   const sendTest = async () => {
@@ -130,7 +149,7 @@ export function NotifierSettings() {
             aria-label="Enable bot notifications"
             type="checkbox"
             checked={enabled}
-            disabled={busy === "enabled"}
+            disabled={!!busy || !status}
             onChange={(e) =>
               void update(
                 "enabled",
@@ -155,7 +174,7 @@ export function NotifierSettings() {
             aria-label="OS desktop popup"
             type="checkbox"
             checked={desktop}
-            disabled={!enabled || busy === "desktop"}
+            disabled={!enabled || !!busy || !status}
             onChange={(e) =>
               void update(
                 "desktop",
@@ -180,7 +199,7 @@ export function NotifierSettings() {
             aria-label="System sound chime"
             type="checkbox"
             checked={sound}
-            disabled={!enabled || busy === "sound"}
+            disabled={!enabled || !!busy || !status}
             onChange={(e) =>
               void update(
                 "sound",
@@ -218,7 +237,7 @@ export function NotifierSettings() {
           <button
             className="button secondary compact"
             type="submit"
-            disabled={!webhookUrl.trim() || busy === "webhook"}
+            disabled={!webhookUrl.trim() || !!busy || !status}
           >
             {busy === "webhook" ? "Saving…" : "Save webhook"}
           </button>
@@ -226,7 +245,7 @@ export function NotifierSettings() {
             <button
               className="button secondary compact"
               type="button"
-              disabled={busy === "clearWebhook"}
+              disabled={!!busy || !status}
               onClick={() =>
                 void update(
                   "clearWebhook",
@@ -267,7 +286,10 @@ export function NotifierSettings() {
               type="text"
               placeholder="e.g. 987654321"
               value={telegramChatId}
-              onChange={(e) => setTelegramChatId(e.target.value)}
+              onChange={(e) => {
+                dirtyChatId.current = true;
+                setTelegramChatId(e.target.value);
+              }}
             />
           </label>
         </div>
@@ -278,7 +300,8 @@ export function NotifierSettings() {
             disabled={
               (!telegramBotToken.trim() && !status?.telegramConfigured) ||
               !telegramChatId.trim() ||
-              busy === "telegram"
+              !!busy ||
+              !status
             }
           >
             {busy === "telegram" ? "Saving…" : "Save Telegram"}
@@ -287,7 +310,7 @@ export function NotifierSettings() {
             <button
               className="button secondary compact"
               type="button"
-              disabled={busy === "clearTelegram"}
+              disabled={!!busy || !status}
               onClick={() =>
                 void update(
                   "clearTelegram",
@@ -303,7 +326,7 @@ export function NotifierSettings() {
             className="button primary compact"
             type="button"
             data-testid="test-notifier-btn"
-            disabled={busy === "test"}
+            disabled={!!busy || !status}
             onClick={() => void sendTest()}
           >
             <Icon name="bell" size={14} />

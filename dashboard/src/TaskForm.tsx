@@ -110,7 +110,15 @@ export default function TaskForm({
       : undefined;
 
   useEffect(() => {
-    dialog.current?.showModal();
+    const el = dialog.current;
+    if (el && !el.open) {
+      el.showModal();
+    }
+    return () => {
+      if (el?.open) {
+        el.close();
+      }
+    };
   }, []);
 
   const update = <K extends keyof ExtendedTaskInput>(
@@ -190,18 +198,24 @@ export default function TaskForm({
   };
 
   const handleExactSeatsOnlyChange = (exactOnly: boolean) => {
+    const targetCount = form.targetSeats?.length ?? 0;
+    const nextExact = targetCount > 0 ? exactOnly : false;
+    const shouldClamp =
+      nextExact && targetCount > 0 && form.requiredSeats > targetCount;
+    if (shouldClamp) {
+      setSeatCountText(String(targetCount));
+    }
     setForm((prev) => {
-      const targetCount = prev.targetSeats?.length ?? 0;
-      const nextExact = targetCount > 0 ? exactOnly : false;
-      const shouldClamp =
-        nextExact && targetCount > 0 && prev.requiredSeats > targetCount;
-      if (shouldClamp) {
-        setSeatCountText(String(targetCount));
-      }
+      const prevTargetCount = prev.targetSeats?.length ?? 0;
+      const resolvedExact = prevTargetCount > 0 ? exactOnly : false;
+      const clamp =
+        resolvedExact &&
+        prevTargetCount > 0 &&
+        prev.requiredSeats > prevTargetCount;
       return {
         ...prev,
-        exactSeatsOnly: nextExact,
-        ...(shouldClamp ? { requiredSeats: targetCount } : {}),
+        exactSeatsOnly: resolvedExact,
+        ...(clamp ? { requiredSeats: prevTargetCount } : {}),
       };
     });
   };
@@ -243,10 +257,10 @@ export default function TaskForm({
       await onCreate({
         ...form,
         requiredSeats: parsedCount,
-        rowPreference: "center",
-        strategy: "best",
-        preferredHall: undefined,
-        preferredShowtime: undefined,
+        rowPreference: form.rowPreference || "center",
+        strategy: form.strategy || "best",
+        preferredHall: form.preferredHall,
+        preferredShowtime: form.preferredShowtime,
         targetSeats,
         exactSeatsOnly,
         refreshBrowserPage: Boolean(form.refreshBrowserPage),
