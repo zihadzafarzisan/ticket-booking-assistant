@@ -1128,4 +1128,107 @@ describe("1s drop sniper, exact seats, live page refresh and telemetry", () => {
     expect(errLogs).toHaveLength(1);
     expect(errLogs[0].message).toContain("fetch failed (×3)");
   });
+
+  it("fails over across distinct shows when Show #1 returns exact_seats_unavailable, but stops failover on login_required", async () => {
+    const root = resolve(".bot-test-data");
+    await mkdir(root, { recursive: true });
+    const directory = await mkdtemp(resolve(root, "failover-"));
+    roots.push(directory);
+    const store = new TaskStore(resolve(directory, "tasks.json"));
+
+    const base1 = candidate();
+    const show1Cand: Candidate = {
+      ...base1,
+      key: "show-1:block",
+      showtime: {
+        ...base1.showtime,
+        id: "show-1",
+        time: "14:00",
+        hall: { ...base1.showtime.hall, id: "h1", name: "Hall 1" },
+        bookingUrl: "https://kichole.com/shows/show-1/seats",
+      },
+    };
+    const show2Cand: Candidate = {
+      ...base1,
+      key: "show-2:block",
+      showtime: {
+        ...base1.showtime,
+        id: "show-2",
+        time: "16:30",
+        hall: { ...base1.showtime.hall, id: "h2", name: "Hall 2" },
+        bookingUrl: "https://kichole.com/shows/show-2/seats",
+      },
+    };
+
+    let mode: "failover" | "login" = "failover";
+    const reserve = vi.fn(async (_taskId: string, show: Candidate["showtime"]) => {
+      if (show.id === "show-1") {
+        if (mode === "login") {
+          return {
+            status: "awaiting_user" as const,
+            message: "Cinema login required.",
+            url: show.bookingUrl,
+            selectedSeats: [],
+            reason: "login_required" as const,
+          };
+        }
+        return {
+          status: "awaiting_user" as const,
+          message: "No matching block on Hall 1.",
+          url: show.bookingUrl,
+          selectedSeats: [],
+          retryable: true,
+          reason: "exact_seats_unavailable" as const,
+        };
+      }
+      return {
+        status: "awaiting_payment" as const,
+        message: "Seats locked on Hall 2.",
+        url: "https://kichole.com/checkout?show=show-2",
+        selectedSeats: ["B1", "B2"],
+      };
+    });
+
+    const browser: BrowserPort = {
+      status: () => ({ connected: true, pages: 1, headless: true }),
+      openSession: vi.fn(async () => {}),
+      reserve,
+      cancel: vi.fn(async () => {}),
+      focus: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+    };
+    const runner = new BotRunner(
+      store,
+      { search: vi.fn(async () => [show1Cand, show2Cand]) },
+      browser,
+    );
+    runners.push(runner);
+    await runner.init();
+
+    // 1. Failover succeeds on Show #2 and promotes it to results[0]
+    const task1 = await runner.create(
+      input({ mode: "instant", autoReserve: true, requiredSeats: 2 }),
+    );
+    await runner.check(task1.id);
+    const after1 = runner.get(task1.id);
+    expect(reserve).toHaveBeenCalledTimes(2);
+    expect(after1.status).toBe("awaiting_payment");
+    expect(after1.results[0].showtime.id).toBe("show-2");
+    expect(after1.results[0].handoff?.status).toBe("awaiting_payment");
+    expect(after1.logs.some((l) => l.message.includes("Failing over to"))).toBe(
+      true,
+    );
+
+    // 2. Blocking login_required on Show #1 must NOT fail over to Show #2
+    reserve.mockClear();
+    mode = "login";
+    const task2 = await runner.create(
+      input({ mode: "instant", autoReserve: true, requiredSeats: 2 }),
+    );
+    await runner.check(task2.id);
+    const after2 = runner.get(task2.id);
+    expect(reserve).toHaveBeenCalledTimes(1);
+    expect(after2.status).toBe("awaiting_user");
+    expect(after2.results[0].handoff?.reason).toBe("login_required");
+  });
 });

@@ -682,4 +682,97 @@ describe("standalone discovery", () => {
     );
     expect(fallbackScore.seatQualityScore).toBeGreaterThan(0);
   });
+
+  it("ranks halls containing the requested row strictly above fallback-only halls even when fallback hall has higher format/price score", async () => {
+    const showHallWithTargetRow: Showtime = {
+      id: "show-hall-1",
+      movie: { id: "m1", title: "Blockbuster" },
+      cinema: {
+        id: "star-cineplex",
+        name: "Star Cineplex (SKS Tower)",
+        location: "Dhaka",
+      },
+      hall: { id: "hall-1", name: "Hall 1", screenType: "standard", capacity: 80 },
+      date: "2099-12-01",
+      time: "19:00",
+      screenType: "standard",
+      price: 700,
+      currency: "BDT",
+      availableSeats: 40,
+      totalSeats: 80,
+      bookingUrl: "https://kichole.com/shows/show-hall-1/seats",
+    };
+    const showFallbackHall: Showtime = {
+      ...showHallWithTargetRow,
+      id: "show-hall-3",
+      hall: { id: "hall-3", name: "Hall 3 IMAX", screenType: "imax", capacity: 80 },
+      screenType: "imax",
+      price: 400,
+      bookingUrl: "https://kichole.com/shows/show-hall-3/seats",
+    };
+
+    const makeMap = (showtimeId: string, rows: string[], fullRows: string[] = []): SeatMap => {
+      const full = new Set(fullRows);
+      return {
+        cinemaId: "star-cineplex",
+        movieId: "m1",
+        showtimeId,
+        hallName: showtimeId,
+        screenType: "standard",
+        totalSeats: rows.length * 6,
+        availableSeats: rows.length * 6,
+        fetchedAt: new Date(),
+        blocks: [],
+        rows: new Map(
+          rows.map((row) => [
+            row,
+            [1, 2, 3, 4, 5, 6].map((n) => ({
+              id: `${row}${n}`,
+              row,
+              number: n,
+              label: `${row}${n}`,
+              status: full.has(row) ? ("occupied" as const) : ("available" as const),
+            })),
+          ]),
+        ),
+      };
+    };
+
+    const adapter = {
+      id: "star-cineplex",
+      name: "Star Cineplex",
+      supportedDomains: ["kichole.com"],
+      config: { enabled: true, priority: 1, timeout: 5000 },
+      searchMovies: async () => [{ id: "m1", title: "Blockbuster" }],
+      getShowtimes: async () => [showFallbackHall, showHallWithTargetRow],
+      getSeatMap: async (show: Showtime) =>
+        show.id === "show-hall-1"
+          ? makeMap(show.id, ["E", "F", "G", "H"])
+          : makeMap(show.id, ["A", "B", "C", "D", "E", "F"], ["E"]), // Row E full -> falls back to F
+      selectSeats: async () => ({ success: true }),
+      addToCart: async () => ({ success: true }),
+      checkout: async () => ({ success: true }),
+      canHandleUrl: () => true,
+      validate: () => ({ valid: true, errors: [] }),
+      getStatus: () => ({ healthy: true, message: "ok" }),
+    };
+
+    const discovery = new DiscoveryService(adapter);
+    const results = await discovery.search(
+      validateTask({
+        movieName: "Blockbuster",
+        targetDate: "2099-12-01",
+        requiredSeats: 2,
+        source: "live",
+        allowedRows: ["E"],
+        allowRowFallback: true,
+        preferredTimes: [],
+      }),
+      new AbortController().signal,
+    );
+    expect(results.length).toBeGreaterThanOrEqual(2);
+    // Hall 1 (direct Row E match) must strictly outrank Hall 3 IMAX (Row F fallback only)
+    expect(results[0].showtime.id).toBe("show-hall-1");
+    expect(results[0].seatBlock.row).toBe("E");
+  });
 });

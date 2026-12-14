@@ -1510,3 +1510,326 @@ test("[W4/W7] UI disables exactSeatsOnly with 0 seats, wires hall tier & showtim
   );
   expect(noOverflow).toBe(true);
 });
+
+test("Dashboard Missions view shows pre-flight drop-readiness warnings and jumps to Cinema Settings", async ({
+  page,
+  request,
+}) => {
+  const inventory = await (await request.get("/api/live")).json();
+  const baseSnapshot = await (await request.get("/api/state")).json();
+  const targetDate = futureDate();
+
+  const makeLiveMonitor = (id: string, movieName: string, seats: number) => ({
+    id,
+    status: "monitoring",
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    checks: 1,
+    input: {
+      movieName,
+      targetDate,
+      requiredSeats: seats,
+      mode: "monitor",
+      source: "live",
+      intervalSeconds: 2,
+      allowedRows: ["E", "F"],
+      preferredTimes: [],
+      locationIds: ["bashundhara"],
+      preferredCategory: "any",
+      rowPreference: "center",
+      strategy: "best",
+      keepTogether: true,
+      autoReserve: true,
+      refreshBrowserPage: true,
+    },
+    results: [],
+    logs: [],
+  });
+
+  const warningSnapshot = {
+    ...baseSnapshot,
+    seq: (baseSnapshot.seq ?? 0) + 1,
+    browser: { connected: false, pages: 0, headless: false },
+    tasks: [
+      makeLiveMonitor("readiness-1", "Avengers: Doomsday", 6),
+      makeLiveMonitor("readiness-2", "Avengers: Doomsday", 6),
+    ],
+  };
+
+  await page.route("**/api/live", (route) => route.fulfill({ json: inventory }));
+  await page.route("**/api/settings", (route) =>
+    route.fulfill({
+      json: {
+        browser: { endpoint: "http://127.0.0.1:9222" },
+        credentials: {
+          configured: false,
+          email: "",
+          remembered: false,
+          canRemember: false,
+        },
+      },
+    }),
+  );
+  await page.route("**/api/state", (route) =>
+    route.fulfill({ json: warningSnapshot }),
+  );
+  await page.route("**/api/events", (route) =>
+    route.fulfill({
+      contentType: "text/event-stream",
+      body: `event: snapshot\ndata: ${JSON.stringify(warningSnapshot)}\n\n`,
+    }),
+  );
+
+  await page.goto("/");
+  await page.getByTestId("nav-tasks").click();
+
+  const banner = page.getByTestId("drop-readiness-banner");
+  await expect(banner).toBeVisible();
+  await expect(
+    banner.getByTestId("readiness-warning-browser-disconnected"),
+  ).toContainText("Cinema browser is not connected yet");
+  await expect(
+    banner.getByTestId("readiness-warning-high-seat-count"),
+  ).toContainText("12 seats across 2 missions");
+  await expect(
+    banner.getByTestId("readiness-warning-credentials-missing"),
+  ).toContainText("No saved Cineplex login configured");
+
+  // Quick button jumps directly to Cinema Settings
+  await banner.getByTestId("readiness-open-settings-btn").click();
+  await expect(
+    page.getByRole("heading", { name: "Your cinema browser" }),
+  ).toBeVisible();
+});
+
+test("stale pre-selected stray seat is auto-cleared before locking exact target seats", async ({
+  browser,
+}) => {
+  const show: Showtime = {
+    id: "show-stale-clear",
+    movie: { id: "movie-upcoming", title: "Upcoming Film" },
+    cinema: { id: "star-cineplex", name: "Sony Square", location: "Mirpur" },
+    hall: { id: "hall-two", name: "VIP Hall", screenType: "2d", capacity: 30 },
+    date: futureDate(),
+    time: "20:00",
+    screenType: "2d",
+    price: 500,
+    currency: "BDT",
+    availableSeats: 25,
+    totalSeats: 30,
+    bookingUrl:
+      "https://kichole.com/shows/show-stale-clear/seats?tenant=star-cineplex",
+  };
+
+  const context = await browser.newContext();
+  try {
+    const fixture = createCineplexPageFixture({
+      showId: "show-stale-clear",
+      initiallyOpen: true,
+      rows: ["D", "E", "F"],
+      seatsPerRow: 10,
+      occupiedSeats: ["E4", "E7"],
+    });
+    await fixture.attach(context);
+    const page = await context.newPage();
+    await page.goto(fixture.bookingUrl);
+
+    // Pre-select a stray seat D1 simulating leftover selection before the drop
+    const straySeat = page.locator('[data-seat-label="D1"]');
+    await expect(straySeat).toBeVisible();
+    await straySeat.click();
+    await expect(straySeat).toHaveAttribute("aria-selected", "true");
+
+    const driver = new BrowserDriver(
+      ".bot-test-data/unused-stale-clear-e2e",
+      true,
+    );
+    Object.assign(driver, {
+      context,
+      pages: new Map([["stale-clear-e2e:show-stale-clear", page]]),
+    });
+
+    const input = validateTask({
+      movieName: "Upcoming Film",
+      targetDate: show.date,
+      requiredSeats: 2,
+      allowedRows: ["E"],
+      targetSeats: ["E5", "E6"],
+      exactSeatsOnly: true,
+      autoReserve: true,
+      mode: "monitor",
+    });
+
+    const result = await driver.reserve(
+      "stale-clear-e2e",
+      show,
+      input,
+      new AbortController().signal,
+    );
+
+    expect(fixture.state.loads).toBe(1);
+    expect(result.status).toBe("awaiting_payment");
+    expect([...result.selectedSeats].sort()).toEqual(["E5", "E6"]);
+    expect(fixture.state.checkoutVisits).toBe(1);
+    expect([...fixture.state.lastCheckoutSeats].sort()).toEqual(["E5", "E6"]);
+  } finally {
+    await context.close();
+  }
+});
+
+test("multi-show failover automatically locks contiguous seats on Show #2 when Show #1 live DOM is fragmented", async ({
+  browser,
+}) => {
+  await mkdir(".bot-test-data", { recursive: true });
+  const dataDir = await mkdtemp(resolve(".bot-test-data", "failover-e2e-"));
+  const date = futureDate();
+  const invFixture = inventoryFixture(date);
+
+  // Ensure Show #1 (cheaper IMAX) ranks #1 over Show #2 (2D) in static discovery
+  invFixture.shows[0].availableSeats = 20;
+  invFixture.shows[0].format = "IMAX";
+  invFixture.shows[0].pricing = [{ category: "premium", price: 40000 }];
+  invFixture.shows[0].priceRange = { minPaisa: 40000, maxPaisa: 40000 };
+  invFixture.shows.push({
+    ...invFixture.shows[0],
+    id: "show-open-backup",
+    hallId: "hall-two",
+    seatMapId: "map-two",
+    time: "16:00",
+    format: "2D",
+    pricing: [{ category: "premium", price: 65000 }],
+    priceRange: { minPaisa: 65000, maxPaisa: 65000 },
+    availableSeats: 20,
+    status: "Selling",
+    effectiveSalesChannel: "Both",
+  });
+
+  const fragmentedOccupied = [
+    "D2",
+    "D4",
+    "D6",
+    "D8",
+    "D10",
+    "E2",
+    "E4",
+    "E6",
+    "E8",
+    "E10",
+    "F2",
+    "F4",
+    "F6",
+    "F8",
+    "F10",
+  ];
+  const show1Fixture = createCineplexPageFixture({
+    showId: "show-open",
+    initiallyOpen: true,
+    rows: ["D", "E", "F"],
+    seatsPerRow: 10,
+    occupiedSeats: fragmentedOccupied,
+  });
+  const show2Fixture = createCineplexPageFixture({
+    showId: "show-open-backup",
+    initiallyOpen: true,
+    rows: ["D", "E", "F"],
+    seatsPerRow: 10,
+    occupiedSeats: [],
+  });
+
+  const visitedShows: string[] = [];
+  let checkoutSeats: string[] = [];
+  let checkoutCount = 0;
+
+  const cinemaContext = await browser.newContext();
+  await cinemaContext.route("https://kichole.com/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname.startsWith("/checkout")) {
+      checkoutCount++;
+      checkoutSeats = (url.searchParams.get("seats") || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: show2Fixture.renderCheckoutHtml(checkoutSeats),
+      });
+      return;
+    }
+    if (url.pathname.includes("/shows/show-open-backup/seats")) {
+      visitedShows.push("show-open-backup");
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: show2Fixture.renderSeatMapHtml(),
+      });
+      return;
+    }
+    if (url.pathname.includes("/shows/show-open/seats")) {
+      visitedShows.push("show-open");
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html",
+        body: show1Fixture.renderSeatMapHtml(),
+      });
+      return;
+    }
+    await route.fulfill({ status: 404, contentType: "text/html", body: "Not found" });
+  });
+
+  const inventory = new LiveInventoryService(invFixture.fetcher);
+  await inventory.refresh();
+  const driver = new BrowserDriver(resolve(dataDir, "unused-profile"), true);
+  Object.assign(driver, { context: cinemaContext });
+  const runner = new BotRunner(
+    new TaskStore(resolve(dataDir, "tasks.json")),
+    new DiscoveryService(new LiveStarCineplexAdapter(inventory)),
+    driver,
+  );
+  await runner.init();
+
+  try {
+    const created = await runner.create({
+      movieName: "Running Film",
+      targetDate: date,
+      requiredSeats: 3,
+      mode: "instant",
+      source: "live",
+      allowedRows: ["E"],
+      preferredTimes: [],
+      locationIds: ["bashundhara"],
+      keepTogether: true,
+      autoReserve: true,
+    });
+
+    await expect
+      .poll(() => runner.get(created.id).status, { timeout: 15_000 })
+      .toBe("awaiting_payment");
+
+    const finalTask = runner.get(created.id);
+    expect(visitedShows).toContain("show-open");
+    expect(visitedShows).toContain("show-open-backup");
+    expect(finalTask.results[0]?.showtime.id).toBe("show-open-backup");
+    expect(finalTask.results[0]?.handoff?.status).toBe("awaiting_payment");
+    expect(finalTask.results[0]?.handoff?.selectedSeats).toHaveLength(3);
+    expect(
+      finalTask.results[0]?.handoff?.selectedSeats.every((s) =>
+        s.startsWith("E"),
+      ),
+    ).toBe(true);
+    expect(checkoutCount).toBe(1);
+    expect(checkoutSeats).toHaveLength(3);
+  } finally {
+    await inventory.stop();
+    await runner.shutdown();
+    await cinemaContext.close().catch(() => {});
+    if (dataDir.startsWith(resolve(".bot-test-data") + sep)) {
+      await rm(dataDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 100,
+      }).catch(() => {});
+    }
+  }
+});

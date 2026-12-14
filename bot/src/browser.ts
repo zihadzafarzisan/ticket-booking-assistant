@@ -157,11 +157,28 @@ function isCheckoutOrPaymentUrl(raw: string): boolean {
   }
 }
 
-function sameTargetPage(current: string, target: string): boolean {
+export function sameTargetPage(current: string, target: string): boolean {
   try {
     const a = new URL(current);
     const b = new URL(target);
-    return a.origin === b.origin && a.pathname === b.pathname && a.search === b.search;
+    if (
+      a.origin === b.origin &&
+      a.pathname === b.pathname &&
+      a.search === b.search
+    ) {
+      return true;
+    }
+    // Live Star Cineplex redirects kichole.com/shows/<id>/seats?tenant=star-cineplex
+    // to starcineplex.com/shows/<id>/seats; treat same show across allowed cinema hosts
+    // as the same target page so refreshPage() uses direct page.reload() instead of re-redirecting.
+    if (isCinemaUrl(current) && isCinemaUrl(target)) {
+      const currentShow = extractShowIdFromUrl(current);
+      const targetShow = extractShowIdFromUrl(target);
+      if (currentShow && targetShow && currentShow === targetShow) {
+        return true;
+      }
+    }
+    return false;
   } catch {
     return false;
   }
@@ -734,13 +751,28 @@ export class BrowserDriver implements BrowserPort {
     }
   }
 
-  reserve(
+  async reserve(
     taskId: string,
     show: Showtime,
     input: TaskInput,
     signal: AbortSignal,
   ): Promise<BrowserHandoff> {
-    if (signal.aborted) return Promise.reject(signal.reason);
+    signal.throwIfAborted();
+    // Phase 1 (parallel across missions): open/reuse this mission's own tab, navigate, and
+    // wait for initial DOM load/hydration OUTSIDE the global booking lock so concurrent
+    // missions don't sit idle waiting behind another mission's page.goto() or hydration wait.
+    const prepared = await this.prepareReservationPage(
+      taskId,
+      show,
+      input,
+      signal,
+    );
+    if (prepared.earlyHandoff) {
+      return prepared.earlyHandoff;
+    }
+    signal.throwIfAborted();
+
+    // Phase 2 (serialized): seat clicking, login, checkout, and window focus stay strictly ordered.
     const prev = this.bookingQueue;
     let releaseQueue!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -766,7 +798,13 @@ export class BrowserDriver implements BrowserPort {
 
     return waitForTurn.then(
       () =>
-        this.performReservation(taskId, show, input, signal).finally(() => {
+        this.performReservation(
+          taskId,
+          show,
+          input,
+          signal,
+          prepared.page,
+        ).finally(() => {
           releaseQueue();
         }),
       (err) => {
@@ -776,12 +814,12 @@ export class BrowserDriver implements BrowserPort {
     );
   }
 
-  private async performReservation(
+  private async prepareReservationPage(
     taskId: string,
     show: Showtime,
     input: TaskInput,
     signal: AbortSignal,
-  ): Promise<BrowserHandoff> {
+  ): Promise<{ page?: Page; earlyHandoff?: BrowserHandoff }> {
     signal.throwIfAborted();
     const targetSeats = normalizeTargetSeats(input);
     const exactOnly = input.exactSeatsOnly === true;
@@ -793,46 +831,17 @@ export class BrowserDriver implements BrowserPort {
     let page = this.pages.get(key);
     const previous = this.selections.get(key);
 
-    // Preserve an already-open individual payment gateway tab for this mission.
+    // Let Phase 2 handle already-open checkout / payment gateway tabs under the lock.
     if (
       page &&
       !page.isClosed() &&
-      (this.paymentKeys.has(key) || isPaymentGatewayUrl(page.url())) &&
-      (isPaymentGatewayUrl(page.url()) ||
-        (input.source === "sandbox" && isSandboxCheckoutUrl(page.url())))
+      (this.paymentKeys.has(key) ||
+        isPaymentGatewayUrl(page.url()) ||
+        (input.openPaymentGateway &&
+          previous?.input === JSON.stringify(input) &&
+          isCheckoutOrPaymentUrl(page.url())))
     ) {
-      this.markPaymentPage(taskId, key, page);
-      await this.raiseWindow(page);
-      return {
-        status: "awaiting_payment",
-        message:
-          input.source === "sandbox"
-            ? "Demo seat selection was verified and the demo checkout page is open. Complete payment in your browser."
-            : "Your verified seats are ready and the payment gateway is open. Complete payment in your browser.",
-        url: page.url(),
-        selectedSeats: previous ? [...previous.labels] : [],
-      };
-    }
-
-    if (
-      input.openPaymentGateway &&
-      page &&
-      !page.isClosed() &&
-      previous?.input === JSON.stringify(input) &&
-      isCheckoutOrPaymentUrl(page.url())
-    ) {
-      if (input.source === "sandbox" && isSandboxCheckoutUrl(page.url())) {
-        this.markPaymentPage(taskId, key, page);
-        await this.raiseWindow(page);
-        return {
-          status: "awaiting_payment",
-          message:
-            "Demo seat selection was verified and the demo checkout page is open. Complete payment in your browser.",
-          url: page.url(),
-          selectedSeats: [...previous.labels],
-        };
-      }
-      return this.gatewayHandoff(taskId, key, page, previous.labels, signal);
+      return { page };
     }
 
     // Reuse this mission's own pre-warmed watch tab if it is pointing at this show and not owned elsewhere.
@@ -929,15 +938,121 @@ export class BrowserDriver implements BrowserPort {
           reloadRes.status() >= 500
         ) {
           return {
-            status: "awaiting_user",
-            message: `Cineplex seat page returned HTTP ${reloadRes.status()}. Retrying.`,
-            url: page.url(),
-            selectedSeats: [],
-            retryable: true,
-            reason: "seat_map_not_ready",
+            earlyHandoff: {
+              status: "awaiting_user",
+              message: `Cineplex seat page returned HTTP ${reloadRes.status()}. Retrying.`,
+              url: page.url(),
+              selectedSeats: [],
+              retryable: true,
+              reason: "seat_map_not_ready",
+            },
           };
         }
       }
+    }
+    signal.throwIfAborted();
+
+    // Opportunistically wait for either seats or a login/challenge prompt in parallel before entering the lock.
+    const alreadySeats = (await page.evaluate(readLiveSeats).catch(() => []))
+      .length;
+    if (!alreadySeats) {
+      await Promise.race([
+        page
+          .locator(SEAT_DOM_SELECTOR)
+          .first()
+          .waitFor({
+            state: "visible",
+            timeout: input.mode === "monitor" ? 2500 : 4000,
+          })
+          .catch(() => {}),
+        page
+          .locator(
+            'input[type="password"], input[autocomplete="one-time-code"], input[name*="otp" i], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], [data-sitekey]',
+          )
+          .first()
+          .waitFor({ state: "visible", timeout: 2500 })
+          .catch(() => {}),
+      ]);
+      signal.throwIfAborted();
+    }
+    return { page };
+  }
+
+  private async performReservation(
+    taskId: string,
+    show: Showtime,
+    input: TaskInput,
+    signal: AbortSignal,
+    preparedPage?: Page,
+  ): Promise<BrowserHandoff> {
+    signal.throwIfAborted();
+    const targetSeats = normalizeTargetSeats(input);
+    const exactOnly = input.exactSeatsOnly === true;
+    const url = allowedBookingUrlForSource(show.bookingUrl, input.source);
+    const context = await this.ensureContext(false, signal);
+    signal.throwIfAborted();
+
+    const key = `${taskId}:${show.id}`;
+    let page =
+      preparedPage && !preparedPage.isClosed()
+        ? preparedPage
+        : this.pages.get(key);
+    const previous = this.selections.get(key);
+
+    // Preserve an already-open individual payment gateway tab for this mission.
+    if (
+      page &&
+      !page.isClosed() &&
+      (this.paymentKeys.has(key) || isPaymentGatewayUrl(page.url())) &&
+      (isPaymentGatewayUrl(page.url()) ||
+        (input.source === "sandbox" && isSandboxCheckoutUrl(page.url())))
+    ) {
+      this.markPaymentPage(taskId, key, page);
+      await this.raiseWindow(page);
+      return {
+        status: "awaiting_payment",
+        message:
+          input.source === "sandbox"
+            ? "Demo seat selection was verified and the demo checkout page is open. Complete payment in your browser."
+            : "Your verified seats are ready and the payment gateway is open. Complete payment in your browser.",
+        url: page.url(),
+        selectedSeats: previous ? [...previous.labels] : [],
+      };
+    }
+
+    if (
+      input.openPaymentGateway &&
+      page &&
+      !page.isClosed() &&
+      previous?.input === JSON.stringify(input) &&
+      isCheckoutOrPaymentUrl(page.url())
+    ) {
+      if (input.source === "sandbox" && isSandboxCheckoutUrl(page.url())) {
+        this.markPaymentPage(taskId, key, page);
+        await this.raiseWindow(page);
+        return {
+          status: "awaiting_payment",
+          message:
+            "Demo seat selection was verified and the demo checkout page is open. Complete payment in your browser.",
+          url: page.url(),
+          selectedSeats: [...previous.labels],
+        };
+      }
+      return this.gatewayHandoff(taskId, key, page, previous.labels, signal);
+    }
+
+    if (!page || page.isClosed() || this.isPageOwnedByOtherTask(page, taskId)) {
+      const created = await context.newPage();
+      if (signal.aborted) {
+        await created.close().catch(() => {});
+        signal.throwIfAborted();
+      }
+      page = created;
+      this.pages.set(key, page);
+      this.preparePage(page);
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    } else {
+      this.preparePage(page);
     }
     signal.throwIfAborted();
 
@@ -1128,12 +1243,24 @@ export class BrowserDriver implements BrowserPort {
     }
 
     let desiredLabels = new Set(selected.map((seat) => seat.label));
-    if (
-      liveSeats.some((seat) => seat.selected && !desiredLabels.has(seat.label))
-    ) {
-      return userHandoff(
-        "Other seats are already selected on this page. Review or clear them in the browser, then retry selection.",
+    const strayLabels = liveSeats
+      .filter((seat) => seat.selected && !desiredLabels.has(seat.label))
+      .map((seat) => seat.label);
+    if (strayLabels.length > 0) {
+      await dismissFloatingBanners(page);
+      signal.throwIfAborted();
+      const clearedStray = await rollbackSeats(page, strayLabels, signal);
+      signal.throwIfAborted();
+      const afterClear = await page.evaluate(readLiveSeats).catch(() => []);
+      const remainingStray = afterClear.some(
+        (seat) => seat.selected && !desiredLabels.has(seat.label),
       );
+      if (!clearedStray || remainingStray) {
+        return userHandoff(
+          "Other seats are already selected on this page and could not be cleared automatically. Review or clear them in the browser, then retry selection.",
+        );
+      }
+      liveSeats = afterClear;
     }
 
     await dismissFloatingBanners(page);
@@ -1215,7 +1342,7 @@ export class BrowserDriver implements BrowserPort {
       });
     }
 
-    const labels = attemptResult.labels;
+    let labels = attemptResult.labels;
     signal.throwIfAborted();
     const checkout = page
       .getByRole("button", {
@@ -1229,10 +1356,13 @@ export class BrowserDriver implements BrowserPort {
       labels: [...labels],
     });
 
-    if (
-      (await checkout.count().catch(() => 0)) &&
-      (await checkout.isEnabled({ timeout: 2000 }).catch(() => false))
-    ) {
+    for (let checkoutAttempt = 0; checkoutAttempt < 2; checkoutAttempt++) {
+      if (
+        !(await checkout.count().catch(() => 0)) ||
+        !(await checkout.isEnabled({ timeout: 2000 }).catch(() => false))
+      ) {
+        break;
+      }
       signal.throwIfAborted();
       await dismissFloatingBanners(page);
       signal.throwIfAborted();
@@ -1242,9 +1372,12 @@ export class BrowserDriver implements BrowserPort {
       await page.waitForLoadState("domcontentloaded").catch(() => {});
       await Promise.race([
         page
-          .waitForURL(/\/(checkout|payment|login|signin|sign-in|auth)(\/|\?|$)/i, {
-            timeout: 2000,
-          })
+          .waitForURL(
+            /\/(checkout|payment|login|signin|sign-in|auth)(\/|\?|$)/i,
+            {
+              timeout: 2000,
+            },
+          )
           .catch(() => {}),
         page
           .locator('input[type="password"]')
@@ -1264,6 +1397,46 @@ export class BrowserDriver implements BrowserPort {
         if (conflict) {
           const cleared = await rollbackSeats(page, labels, signal);
           this.selections.delete(key);
+          // On first checkout conflict with fallback allowed, immediately re-read live DOM
+          // and retry with a fresh contiguous fallback block before handing off.
+          if (checkoutAttempt === 0 && cleared && !exactOnly) {
+            signal.throwIfAborted();
+            const freshSeats = await page
+              .evaluate(readLiveSeats)
+              .catch(() => []);
+            const fallback = pickFallbackSeats(
+              freshSeats,
+              show,
+              input,
+              new Set(labels),
+              targetSeats,
+            );
+            const fallbackDesired = new Set(fallback.map((s) => s.label));
+            if (
+              fallback.length === expectedSeatCount &&
+              !freshSeats.some(
+                (s) => s.selected && !fallbackDesired.has(s.label),
+              )
+            ) {
+              const retryClick = await clickAndVerifySeats(
+                page,
+                fallback,
+                fallbackDesired,
+                signal,
+              );
+              signal.throwIfAborted();
+              if (retryClick.ok) {
+                selected = fallback;
+                desiredLabels = fallbackDesired;
+                labels = retryClick.labels;
+                this.selections.set(key, {
+                  input: JSON.stringify(input),
+                  labels: [...labels],
+                });
+                continue;
+              }
+            }
+          }
           return userHandoff(
             `Checkout reported a seat conflict (${conflict}). ${
               cleared
@@ -1315,6 +1488,7 @@ export class BrowserDriver implements BrowserPort {
       await page
         .waitForURL((u) => isCheckoutOrPaymentUrl(u.href), { timeout: 10_000 })
         .catch(() => {});
+      break;
     }
 
     signal.throwIfAborted();
@@ -1700,7 +1874,7 @@ async function waitForSeatSelectionState(
       return { matched: true, seat: found };
     if (expectedSelected && found.status === "occupied")
       return { matched: false, seat: found };
-    await abortableDelay(80, signal);
+    await abortableDelay(40, signal);
   }
   const seats = await page.evaluate(readLiveSeats).catch(() => []);
   const found = seats.find((s) => s.label === label);

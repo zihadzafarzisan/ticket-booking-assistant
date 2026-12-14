@@ -154,9 +154,9 @@ export class DiscoveryService {
     }));
     return candidates
       .sort((a, b) => {
-        const aExact = a.seatBlock.id.startsWith("exact-") ? 1 : 0;
-        const bExact = b.seatBlock.id.startsWith("exact-") ? 1 : 0;
-        if (aExact !== bExact) return bExact - aExact;
+        const tierDiff =
+          candidateRowTier(b, input) - candidateRowTier(a, input);
+        if (tierDiff !== 0) return tierDiff;
         const rowDiff = rowToOrder(a.seatBlock.row) - rowToOrder(b.seatBlock.row);
         if (input.rowPreference === "front" && rowDiff !== 0) return rowDiff;
         if (input.rowPreference === "back" && rowDiff !== 0) return -rowDiff;
@@ -284,9 +284,9 @@ export class DiscoveryService {
     }));
     return candidates
       .sort((a, b) => {
-        const aExact = a.seatBlock.id.startsWith("exact-") ? 1 : 0;
-        const bExact = b.seatBlock.id.startsWith("exact-") ? 1 : 0;
-        if (aExact !== bExact) return bExact - aExact;
+        const tierDiff =
+          candidateRowTier(b, input) - candidateRowTier(a, input);
+        if (tierDiff !== 0) return tierDiff;
         const rowDiff = rowToOrder(a.seatBlock.row) - rowToOrder(b.seatBlock.row);
         if (input.rowPreference === "front" && rowDiff !== 0) return rowDiff;
         if (input.rowPreference === "back" && rowDiff !== 0) return -rowDiff;
@@ -303,6 +303,31 @@ function normalizeBaseRow(raw: string): string {
     .replace(/^ROW\s*/i, "")
     .replace(/:\d+$/, "")
     .replace(/\d+$/, "");
+}
+
+function candidateRowTier(candidate: Candidate, input: TaskInput): number {
+  if (candidate.seatBlock.id.startsWith("exact-")) return 3;
+  const parts = candidate.seatBlock.row
+    .split(",")
+    .map(normalizeBaseRow)
+    .filter(Boolean);
+  if (input.allowedRows.length > 0) {
+    const allowed = new Set(
+      input.allowedRows.map(normalizeBaseRow).filter(Boolean),
+    );
+    if (parts.length > 0 && parts.every((part) => allowed.has(part))) {
+      return 2;
+    }
+  }
+  if (input.targetSeats?.length) {
+    const targetRows = new Set(
+      input.targetSeats.map(normalizeBaseRow).filter(Boolean),
+    );
+    if (parts.length > 0 && parts.every((part) => targetRows.has(part))) {
+      return 2;
+    }
+  }
+  return 1;
 }
 
 function rowToOrder(rawRow: string): number {

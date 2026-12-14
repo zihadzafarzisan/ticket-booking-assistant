@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright";
 import { isPaymentGatewayUrl, openPaymentGateway } from "./payment-handoff";
-import { BrowserDriver } from "./browser";
+import { BrowserDriver, sameTargetPage } from "./browser";
 import { validateTask } from "./contracts";
 import type { Showtime } from "../../packages/core/src";
 
@@ -285,4 +285,255 @@ describe("individual payment gateway tabs for simultaneous missions", () => {
     expect(gwPages[1]!.isClosed()).toBe(false);
     expect(gwPages[2]!.isClosed()).toBe(false);
   }, 30_000);
+});
+
+describe("stale pre-selected seat auto-clear and checkout conflict fallback", () => {
+  it("auto-clears stray pre-selected seats before locking targets, hands off if stray clear fails, and retries fallback on checkout conflict", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cinebot-edge-dom-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const context = await chromium.launchPersistentContext(
+      join(dir, "profile"),
+      { headless: true },
+    );
+    cleanups.push(() => context.close());
+
+    await context.route("https://starcineplex.com/**", (route) => {
+      const parsed = new URL(route.request().url());
+      if (parsed.pathname === "/checkout") {
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body><h1>Checkout (${parsed.searchParams.get("seats")})</h1></body></html>`,
+        });
+      }
+      if (parsed.pathname.includes("show-stray-clearable")) {
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body>
+            <div style="display:flex;gap:6px">
+              ${[1, 2, 3, 4, 5, 6]
+                .map(
+                  (n) =>
+                    `<button type="button" data-seat-label="E${n}" aria-selected="${n === 1 ? "true" : "false"}" style="width:32px;height:32px" onclick="this.setAttribute('aria-selected', this.getAttribute('aria-selected') === 'true' ? 'false' : 'true'); const sel = Array.from(document.querySelectorAll('[aria-selected=true]')).map(b => b.textContent); document.getElementById('proceed').disabled = sel.length === 0; document.getElementById('proceed').dataset.seats = sel.join(',');">E${n}</button>`,
+                )
+                .join("")}
+            </div>
+            <button id="proceed" data-seats="E1" onclick="location.href='/checkout?seats=' + encodeURIComponent(this.dataset.seats)">Proceed to checkout</button>
+          </body></html>`,
+        });
+      }
+      if (parsed.pathname.includes("show-stray-stuck")) {
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body>
+            <div style="display:flex;gap:6px">
+              ${[1, 2, 3, 4, 5, 6]
+                .map(
+                  (n) =>
+                    `<button type="button" data-seat-label="E${n}" aria-selected="${n === 1 ? "true" : "false"}" style="width:32px;height:32px">E${n}</button>`,
+                )
+                .join("")}
+            </div>
+            <button id="proceed">Proceed to checkout</button>
+          </body></html>`,
+        });
+      }
+      // show-checkout-conflict: first checkout with E5,E6 shows conflict alert & marks E5 occupied; retry with fallback succeeds
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html><body>
+          <div id="alert" role="alert" style="display:none"></div>
+          <div style="display:flex;gap:6px">
+            ${[1, 2, 3, 4, 5, 6]
+              .map(
+                (n) =>
+                  `<button type="button" data-seat-label="E${n}" aria-selected="false" style="width:32px;height:32px" onclick="if (this.disabled) return; this.setAttribute('aria-selected', this.getAttribute('aria-selected') === 'true' ? 'false' : 'true'); const sel = Array.from(document.querySelectorAll('[aria-selected=true]')).map(b => b.textContent); document.getElementById('proceed').disabled = sel.length === 0; document.getElementById('proceed').dataset.seats = sel.join(',');">E${n}</button>`,
+              )
+              .join("")}
+          </div>
+          <button id="proceed" disabled onclick="const s = this.dataset.seats || ''; if (s.includes('E5')) { const a = document.getElementById('alert'); a.style.display = 'block'; a.textContent = 'Seat E5 already taken'; const b5 = document.querySelector('[data-seat-label=E5]'); b5.setAttribute('aria-selected', 'false'); b5.disabled = true; b5.setAttribute('data-status', 'occupied'); } else { location.href='/checkout?seats=' + encodeURIComponent(s); }">Proceed to checkout</button>
+        </body></html>`,
+      });
+    });
+
+    const driver = new BrowserDriver(join(dir, "unused"), true);
+    Object.assign(driver, { context });
+
+    const makeShow = (id: string): Showtime => ({
+      id,
+      movie: { id: "m1", title: "Edge Film" },
+      cinema: { id: "star-cineplex", name: "Star Cineplex", location: "Dhaka" },
+      hall: { id: "h1", name: "Hall 1", screenType: "standard", capacity: 6 },
+      date: "2099-12-01",
+      time: "19:00",
+      screenType: "standard",
+      price: 550,
+      currency: "BDT",
+      availableSeats: 6,
+      totalSeats: 6,
+      bookingUrl: `https://starcineplex.com/shows/${id}/seats`,
+    });
+
+    const signal = new AbortController().signal;
+
+    // 1. Clearable stray seat E1 is automatically deselected before locking E5, E6
+    const clearedRes = await driver.reserve(
+      "task-stray-ok",
+      makeShow("show-stray-clearable"),
+      validateTask({
+        movieName: "Edge Film",
+        targetDate: "2099-12-01",
+        requiredSeats: 2,
+        source: "live",
+        allowedRows: ["E"],
+        targetSeats: ["E5", "E6"],
+        exactSeatsOnly: true,
+      }),
+      signal,
+    );
+    expect(clearedRes.status).toBe("awaiting_payment");
+    expect(clearedRes.selectedSeats).toEqual(["E5", "E6"]);
+    expect(clearedRes.url).toContain("seats=E5%2CE6");
+
+    // 2. Unclearable stray seat E1 safely hands off to awaiting_user
+    const stuckRes = await driver.reserve(
+      "task-stray-stuck",
+      makeShow("show-stray-stuck"),
+      validateTask({
+        movieName: "Edge Film",
+        targetDate: "2099-12-01",
+        requiredSeats: 2,
+        source: "live",
+        allowedRows: ["E"],
+        targetSeats: ["E5", "E6"],
+        exactSeatsOnly: true,
+      }),
+      signal,
+    );
+    expect(stuckRes.status).toBe("awaiting_user");
+    expect(stuckRes.message).toContain("could not be cleared automatically");
+
+    // 3. Checkout seat-conflict alert triggers rollback + fresh contiguous fallback retry
+    const conflictRes = await driver.reserve(
+      "task-conflict-retry",
+      makeShow("show-checkout-conflict"),
+      validateTask({
+        movieName: "Edge Film",
+        targetDate: "2099-12-01",
+        requiredSeats: 2,
+        source: "live",
+        allowedRows: ["E"],
+        targetSeats: ["E5", "E6"],
+        exactSeatsOnly: false,
+      }),
+      signal,
+    );
+    expect(conflictRes.status).toBe("awaiting_payment");
+    expect(conflictRes.selectedSeats).toHaveLength(2);
+    expect(conflictRes.selectedSeats).not.toContain("E5");
+    expect(conflictRes.url).toContain("/checkout?seats=");
+  }, 30_000);
+
+  it("matches kichole.com -> starcineplex.com redirected show pages in sameTargetPage and locks live starcineplex.com descending-row DOM", async () => {
+    expect(
+      sameTargetPage(
+        "https://starcineplex.com/shows/6dbd24d6-7b6b-47e9-81f2-3abd154e19c4/seats",
+        "https://kichole.com/shows/6dbd24d6-7b6b-47e9-81f2-3abd154e19c4/seats?tenant=star-cineplex",
+      ),
+    ).toBe(true);
+    expect(
+      sameTargetPage(
+        "https://starcineplex.com/shows/show-a/seats",
+        "https://kichole.com/shows/show-b/seats?tenant=star-cineplex",
+      ),
+    ).toBe(false);
+    expect(
+      sameTargetPage(
+        "https://evil.example/shows/show-a/seats",
+        "https://kichole.com/shows/show-a/seats?tenant=star-cineplex",
+      ),
+    ).toBe(false);
+
+    const dir = await mkdtemp(join(tmpdir(), "cinebot-live-dom-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const context = await chromium.launchPersistentContext(
+      join(dir, "profile"),
+      { headless: true },
+    );
+    cleanups.push(() => context.close());
+
+    // Exact live starcineplex.com DOM structure: descending left-to-right seats (A19, A18, A17 + 240px aisle + A12),
+    // sold seat via aria-disabled="true" (no HTML disabled attr), Continue button rendered only once >= 1 seat selected.
+    await context.route("https://starcineplex.com/**", (route) => {
+      const parsed = new URL(route.request().url());
+      if (parsed.pathname === "/checkout") {
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body><h1>Checkout (${parsed.searchParams.get("seats")})</h1></body></html>`,
+        });
+      }
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html><body>
+          <div style="position:relative;height:120px">
+            <button type="button" role="gridcell" aria-selected="false" aria-label="Row A seat A19, available, Lounger, ৳400" data-seat-id="A19" data-seat-state="available" data-status="available" data-category="lounger" style="position:absolute;left:211px;width:44px;height:44px"><span aria-hidden="true">A19</span></button>
+            <button type="button" role="gridcell" aria-selected="false" aria-label="Row A seat A18, available, Lounger, ৳400" data-seat-id="A18" data-seat-state="available" data-status="available" data-category="lounger" style="position:absolute;left:259px;width:44px;height:44px"><span aria-hidden="true">A18</span></button>
+            <button type="button" role="gridcell" aria-selected="false" aria-disabled="true" aria-label="Row A seat A17, sold, Lounger, ৳400" data-seat-id="A17" data-seat-state="sold" data-status="booked" data-category="lounger" style="position:absolute;left:307px;width:44px;height:44px"><span aria-hidden="true">A17</span></button>
+            <button type="button" role="gridcell" aria-selected="false" aria-label="Row A seat A12, available, Lounger, ৳400" data-seat-id="A12" data-seat-state="available" data-status="available" data-category="lounger" style="position:absolute;left:547px;width:44px;height:44px"><span aria-hidden="true">A12</span></button>
+          </div>
+          <div id="bar"></div>
+          <script>
+            document.querySelectorAll('[data-seat-id]').forEach((btn) => {
+              btn.addEventListener('click', () => {
+                if (btn.getAttribute('aria-disabled') === 'true') return;
+                const next = btn.getAttribute('aria-selected') !== 'true';
+                btn.setAttribute('aria-selected', String(next));
+                btn.setAttribute('data-seat-state', next ? 'selected' : 'available');
+                const sel = Array.from(document.querySelectorAll('[aria-selected="true"]')).map((b) => b.getAttribute('data-seat-id'));
+                document.getElementById('bar').innerHTML = sel.length
+                  ? '<button type="button" onclick="location.href=\\'/checkout?seats=' + encodeURIComponent(sel.join(',')) + '\\'">Continue</button>'
+                  : '';
+              });
+            });
+          </script>
+        </body></html>`,
+      });
+    });
+
+    const driver = new BrowserDriver(join(dir, "unused"), true);
+    Object.assign(driver, { context });
+
+    const show: Showtime = {
+      id: "6dbd24d6-7b6b-47e9-81f2-3abd154e19c4",
+      movie: { id: "m-clayface", title: "Clayface" },
+      cinema: { id: "star-cineplex", name: "Star Cineplex (SKS Tower)", location: "Dhaka" },
+      hall: { id: "h1", name: "Hall 1", screenType: "standard", capacity: 264 },
+      date: "2099-12-01",
+      time: "11:45",
+      screenType: "standard",
+      price: 400,
+      currency: "BDT",
+      availableSeats: 3,
+      totalSeats: 4,
+      bookingUrl: "https://starcineplex.com/shows/6dbd24d6-7b6b-47e9-81f2-3abd154e19c4/seats",
+    };
+
+    const res = await driver.reserve(
+      "task-live-dom",
+      show,
+      validateTask({
+        movieName: "Clayface",
+        targetDate: "2099-12-01",
+        requiredSeats: 2,
+        source: "live",
+        allowedRows: ["A"],
+        preferredCategory: "lounger",
+      }),
+      new AbortController().signal,
+    );
+    expect(res.status).toBe("awaiting_payment");
+    expect(res.selectedSeats.sort()).toEqual(["A18", "A19"]);
+    expect(res.url).toContain("/checkout?seats=");
+  }, 20_000);
 });

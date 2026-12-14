@@ -12,6 +12,7 @@ import type {
   Activity,
   BotTask,
   Candidate,
+  HandoffReason,
   PageRefreshResult,
   Snapshot,
   TaskInput,
@@ -650,58 +651,124 @@ export class BotRunner {
   ) {
     if (task.input.source === "demo")
       throw new Error("Demo tasks cannot open a live booking.");
-    let targets: Candidate[] = [];
+    const failoverReasons = new Set<HandoffReason>([
+      "exact_seats_unavailable",
+      "seat_map_not_ready",
+      "seat_stolen_mid_click",
+    ]);
+    const targetGroups: Candidate[][] = [];
     if (key) {
       const found = task.results.find((r) => r.key === key);
       if (!found) throw new Error("Seat option not found.");
-      targets = [found];
+      targetGroups.push([found]);
     } else if (task.input.strategy === "each_location") {
-      const seen = new Set<string>();
+      const byBranch = new Map<string, Candidate[]>();
+      const seenShowPerBranch = new Map<string, Set<string>>();
       for (const result of task.results) {
         const branch = getShowtimeLocationId(result.showtime);
-        if (!seen.has(branch)) {
-          seen.add(branch);
-          targets.push(result);
+        let group = byBranch.get(branch);
+        let seenShows = seenShowPerBranch.get(branch);
+        if (!group || !seenShows) {
+          group = [];
+          seenShows = new Set<string>();
+          byBranch.set(branch, group);
+          seenShowPerBranch.set(branch, seenShows);
+        }
+        if (!seenShows.has(result.showtime.id) && group.length < 3) {
+          seenShows.add(result.showtime.id);
+          group.push(result);
         }
       }
-    } else targets = task.results.slice(0, 1);
-    if (!targets.length)
+      targetGroups.push(...byBranch.values());
+    } else {
+      const seenShows = new Set<string>();
+      const bestGroup: Candidate[] = [];
+      for (const result of task.results) {
+        if (!seenShows.has(result.showtime.id) && bestGroup.length < 4) {
+          seenShows.add(result.showtime.id);
+          bestGroup.push(result);
+        }
+      }
+      if (bestGroup.length) targetGroups.push(bestGroup);
+    }
+    if (!targetGroups.length)
       throw new Error("No seat option is available. Run another check.");
     signal.throwIfAborted();
     task.status = "selecting";
     task.pageRefreshState = "selecting";
     await this.persist();
     signal.throwIfAborted();
-    for (const result of targets) {
-      signal.throwIfAborted();
-      if (result.handoff?.status === "awaiting_payment") continue;
-      this.log(
-        task,
-        `Opening ${result.showtime.cinema.name} at ${result.showtime.time}.`,
-      );
-      await this.persist();
-      signal.throwIfAborted();
-      const rawHandoff = await this.browser.reserve(
-        task.id,
-        result.showtime,
-        task.input,
-        signal,
-      );
-      signal.throwIfAborted();
-      const handoff = this.verifyHandoff(task, rawHandoff);
-      result.handoff = handoff;
-      this.log(
-        task,
-        handoff.message,
-        handoff.status === "awaiting_payment" ? "success" : "warning",
-      );
+
+    const resolvedTargets: Candidate[] = [];
+    const attemptedTargets: Candidate[] = [];
+    for (const group of targetGroups) {
+      let groupOutcome: Candidate | undefined;
+      for (let idx = 0; idx < group.length; idx++) {
+        signal.throwIfAborted();
+        const result = group[idx];
+        if (result.handoff?.status === "awaiting_payment") {
+          groupOutcome = result;
+          break;
+        }
+        this.log(
+          task,
+          idx === 0
+            ? `Opening ${result.showtime.cinema.name} at ${result.showtime.time}.`
+            : `Failing over to ${result.showtime.cinema.name} (${result.showtime.hall.name}) at ${result.showtime.time}.`,
+        );
+        await this.persist();
+        signal.throwIfAborted();
+        const rawHandoff = await this.browser.reserve(
+          task.id,
+          result.showtime,
+          task.input,
+          signal,
+        );
+        signal.throwIfAborted();
+        const handoff = this.verifyHandoff(task, rawHandoff);
+        result.handoff = handoff;
+        attemptedTargets.push(result);
+        groupOutcome = result;
+        this.log(
+          task,
+          handoff.message,
+          handoff.status === "awaiting_payment" ? "success" : "warning",
+        );
+        if (handoff.status === "awaiting_payment") {
+          break;
+        }
+        const canFailover =
+          idx < group.length - 1 &&
+          handoff.reason !== undefined &&
+          failoverReasons.has(handoff.reason);
+        if (!canFailover) {
+          break;
+        }
+      }
+      if (groupOutcome) resolvedTargets.push(groupOutcome);
     }
+
+    // If best-strategy failover succeeded on a secondary show, promote it to results[0]
+    // so dashboard, notifier, and terminal monitor display the winning show/hall.
+    if (
+      !key &&
+      task.input.strategy === "best" &&
+      resolvedTargets.length === 1 &&
+      resolvedTargets[0].handoff?.status === "awaiting_payment"
+    ) {
+      const winnerIdx = task.results.indexOf(resolvedTargets[0]);
+      if (winnerIdx > 0) {
+        task.results.splice(winnerIdx, 1);
+        task.results.unshift(resolvedTargets[0]);
+      }
+    }
+
     if (
       fromMonitorCheck &&
       task.input.mode === "monitor" &&
-      targets.every((r) => r.handoff?.retryable === true)
+      resolvedTargets.every((r) => r.handoff?.retryable === true)
     ) {
-      for (const r of targets) {
+      for (const r of attemptedTargets) {
         if (
           r.handoff?.reason === "exact_seats_unavailable" ||
           r.handoff?.reason === "seat_map_not_ready"
@@ -718,18 +785,20 @@ export class BotRunner {
       task.pageRefreshState = "refreshing";
       task.waitReason = {
         title: "Retrying seat selection",
-        message: targets[0].handoff?.message || "Retrying seat selection.",
+        message:
+          resolvedTargets[0]?.handoff?.message || "Retrying seat selection.",
       };
       task.results = [];
       return true;
     }
     this.domGatedShows.delete(task.id);
-    const allPaymentReady = targets.every(
+    const allPaymentReady = resolvedTargets.every(
       (r) => r.handoff?.status === "awaiting_payment",
     );
     task.status = allPaymentReady ? "awaiting_payment" : "awaiting_user";
     task.pageRefreshState =
-      allPaymentReady || targets.some((r) => r.handoff?.selectedSeats.length)
+      allPaymentReady ||
+      resolvedTargets.some((r) => r.handoff?.selectedSeats.length)
         ? "handoff"
         : "idle";
     return false;

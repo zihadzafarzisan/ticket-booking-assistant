@@ -1,11 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Activity, TaskStatus } from "../../bot/src/contracts";
+import type {
+  Activity,
+  CredentialStatus,
+  TaskStatus,
+} from "../../bot/src/contracts";
 import { Icon } from "./icons";
 import { api, subscribe } from "./api";
 import TaskForm from "./TaskForm";
 import SeatInspector from "./SeatInspector";
 import LiveCineplex from "./LiveCineplex";
 import DemoTestWindow from "./DemoTestWindow";
+import DropReadinessBanner from "./DropReadinessBanner";
 import { CinemaSettings } from "./CinemaSettings";
 import { NotifierSettings } from "./NotifierSettings";
 import MovieBooking, { type MovieBookingChoice } from "./MovieBooking";
@@ -371,6 +376,8 @@ export default function App() {
   const [showForm, setShowForm] = useState(false);
   const [inventory, setInventory] = useState<LiveInventory>();
   const [sandbox, setSandbox] = useState<DemoSandboxState>();
+  const [credentialsStatus, setCredentialsStatus] =
+    useState<CredentialStatus>();
   const [missionSeed, setMissionSeed] = useState<Partial<ExtendedTaskInput>>();
   const [bookingChoice, setBookingChoice] = useState<MovieBookingChoice>();
   const [editingTaskId, setEditingTaskId] = useState<string>();
@@ -462,6 +469,13 @@ export default function App() {
     api<DemoSandboxState>("/demo-sandbox")
       .then((value) => {
         if (mounted) setSandbox(value);
+      })
+      .catch(() => {});
+    api<{ credentials?: CredentialStatus }>("/settings")
+      .then((value) => {
+        if (mounted && value?.credentials) {
+          setCredentialsStatus(value.credentials);
+        }
       })
       .catch(() => {});
     const openEventStream = () => {
@@ -1165,6 +1179,14 @@ export default function App() {
                     </button>
                   )}
                 </div>
+                {page === "tasks" && (
+                  <DropReadinessBanner
+                    tasks={tasks}
+                    browser={snapshot.browser}
+                    credentials={credentialsStatus}
+                    onOpenSettings={() => navigate("settings")}
+                  />
+                )}
                 {page === "tasks" && (
                   <div className="list-toolbar">
                     <div className="search-input">
@@ -1997,9 +2019,16 @@ export default function App() {
             <div className="settings-grid">
               <CinemaSettings
                 browser={snapshot.browser}
-                onChanged={async () =>
-                  applySnapshot(await api<ExtendedSnapshot>("/state"))
-                }
+                onChanged={async () => {
+                  applySnapshot(await api<ExtendedSnapshot>("/state"));
+                  api<{ credentials?: CredentialStatus }>("/settings")
+                    .then((value) => {
+                      if (value?.credentials) {
+                        setCredentialsStatus(value.credentials);
+                      }
+                    })
+                    .catch(() => {});
+                }}
               />
               <NotifierSettings />
               <section className="panel settings-card">
