@@ -146,21 +146,52 @@ export class BrowserConnection {
   private endpoint = "http://127.0.0.1:9222";
   private epoch = 0;
   private browser?: Browser;
+  private context?: BrowserContext;
   private pending?: Promise<BrowserContext>;
   private opening?: Promise<BrowserContext>;
   private disconnectListeners = new Set<() => void>();
+  private connectListeners = new Set<(context: BrowserContext) => void>();
+  private autoMonitorActive = false;
+  private healthChecking = false;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private healthTimer?: ReturnType<typeof setInterval>;
+  private reconnectAttempt = 0;
+  private readonly reconnectDelaysMs: number[];
+  private readonly healthIntervalMs: number;
+  private readonly healthPingTimeoutMs: number;
   constructor(
     private directory: string,
-    private launchOptions: { executablePath?: string; headless?: boolean } = {},
-  ) {}
+    private launchOptions: {
+      executablePath?: string;
+      headless?: boolean;
+      reconnectDelaysMs?: number[];
+      healthIntervalMs?: number;
+      healthPingTimeoutMs?: number;
+    } = {},
+  ) {
+    this.reconnectDelaysMs = launchOptions.reconnectDelaysMs || [
+      2_000, 5_000, 10_000, 30_000,
+    ];
+    this.healthIntervalMs = launchOptions.healthIntervalMs ?? 15_000;
+    this.healthPingTimeoutMs = launchOptions.healthPingTimeoutMs ?? 5_000;
+  }
   onDisconnect(listener: () => void): () => void {
     this.disconnectListeners.add(listener);
     return () => {
       this.disconnectListeners.delete(listener);
     };
   }
+  onConnect(listener: (context: BrowserContext) => void): () => void {
+    this.connectListeners.add(listener);
+    return () => {
+      this.connectListeners.delete(listener);
+    };
+  }
   isConnected(): boolean {
     return !!this.browser?.isConnected();
+  }
+  currentContext(): BrowserContext | undefined {
+    return this.browser?.isConnected() ? this.context : undefined;
   }
   private emitDisconnect() {
     for (const listener of this.disconnectListeners) {
@@ -169,6 +200,179 @@ export class BrowserConnection {
       } catch {
         /* ignore subscriber errors */
       }
+    }
+  }
+  private emitConnect(context: BrowserContext) {
+    for (const listener of this.connectListeners) {
+      try {
+        listener(context);
+      } catch {
+        /* ignore subscriber errors */
+      }
+    }
+  }
+  private clearReconnectTimer() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+  }
+  /**
+   * Probes an HTTP CDP endpoint safely without ever triggering Chrome 144+/158
+   * approval dialogs (which return HTTP 404 on /json/version) or launching Chrome.
+   */
+  async probeHttpEndpoint(): Promise<boolean> {
+    let endpoint: URL;
+    try {
+      endpoint = new URL(this.endpoint);
+    } catch {
+      return false;
+    }
+    if (endpoint.protocol !== "http:") return false;
+    try {
+      const response = await fetch(`${this.endpoint}/json/version`, {
+        signal: AbortSignal.timeout(1500),
+        redirect: "error",
+      });
+      if (response.status !== 200) return false;
+      const data = (await response.json()) as {
+        webSocketDebuggerUrl?: string;
+      };
+      if (!data.webSocketDebuggerUrl) return false;
+      const socket = new URL(data.webSocketDebuggerUrl);
+      return (
+        socket.protocol === "ws:" &&
+        ["127.0.0.1", "localhost", "[::1]"].includes(socket.hostname) &&
+        !socket.username &&
+        !socket.password &&
+        socket.port === endpoint.port &&
+        browserPath.test(socket.pathname) &&
+        !socket.search &&
+        !socket.hash
+      );
+    } catch {
+      return false;
+    }
+  }
+  async tryAutoAttach(): Promise<BrowserContext | undefined> {
+    if (this.browser?.isConnected() && this.context) return this.context;
+    if (this.pending || this.opening) return undefined;
+    const myEpoch = this.epoch;
+    const ready = await this.probeHttpEndpoint();
+    if (!ready || myEpoch !== this.epoch) return undefined;
+    try {
+      return await this.attach();
+    } catch {
+      return undefined;
+    }
+  }
+  private scheduleReconnect() {
+    if (!this.autoMonitorActive || this.reconnectTimer) return;
+    if (this.browser?.isConnected()) return;
+    const idx = Math.min(
+      this.reconnectAttempt,
+      this.reconnectDelaysMs.length - 1,
+    );
+    const delay = this.reconnectDelaysMs[idx] ?? 30_000;
+    this.reconnectAttempt++;
+    const myEpoch = this.epoch;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (!this.autoMonitorActive || myEpoch !== this.epoch) return;
+      void this.tryAutoAttach().then((ctx) => {
+        if (!ctx && this.autoMonitorActive && myEpoch === this.epoch) {
+          this.scheduleReconnect();
+        }
+      });
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
+  private async checkConnectionHealth() {
+    if (!this.autoMonitorActive || this.healthChecking) return;
+    this.healthChecking = true;
+    try {
+      const browser = this.browser;
+      if (!browser) {
+        if (!this.reconnectTimer && !this.pending && !this.opening) {
+          await this.tryAutoAttach();
+        }
+        return;
+      }
+      if (!browser.isConnected()) {
+        this.handleUnexpectedDisconnect(browser);
+        return;
+      }
+      // Lightweight CDP keepalive ping to detect half-open dead WebSockets early.
+      const newBrowserCdp = (
+        browser as unknown as {
+          newBrowserCDPSession?: () => Promise<{
+            send(method: string): Promise<unknown>;
+            detach(): Promise<void>;
+          }>;
+        }
+      ).newBrowserCDPSession;
+      if (typeof newBrowserCdp === "function") {
+        let cdp:
+          | { send(method: string): Promise<unknown>; detach(): Promise<void> }
+          | undefined;
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const ping = (async () => {
+            cdp = await newBrowserCdp.call(browser);
+            await cdp.send("Browser.getVersion");
+          })();
+          await Promise.race([
+            ping,
+            new Promise<never>((_, reject) => {
+              timeoutId = setTimeout(
+                () => reject(new Error("CDP health ping timed out")),
+                this.healthPingTimeoutMs,
+              );
+              timeoutId.unref?.();
+            }),
+          ]);
+        } catch {
+          if (this.browser === browser) {
+            if (browser.isConnected()) {
+              await browser.close().catch(() => {});
+            }
+            this.handleUnexpectedDisconnect(browser);
+          }
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+          await cdp?.detach().catch(() => {});
+        }
+      }
+    } finally {
+      this.healthChecking = false;
+    }
+  }
+  private handleUnexpectedDisconnect(browser: Browser) {
+    if (this.browser !== browser) return;
+    this.browser = undefined;
+    this.context = undefined;
+    this.emitDisconnect();
+    if (this.autoMonitorActive) {
+      this.reconnectAttempt = 0;
+      this.scheduleReconnect();
+    }
+  }
+  startAutoMonitor() {
+    if (this.autoMonitorActive) return;
+    this.autoMonitorActive = true;
+    this.reconnectAttempt = 0;
+    void this.tryAutoAttach();
+    this.healthTimer = setInterval(() => {
+      void this.checkConnectionHealth();
+    }, this.healthIntervalMs);
+    this.healthTimer.unref?.();
+  }
+  stopAutoMonitor() {
+    this.autoMonitorActive = false;
+    this.clearReconnectTimer();
+    if (this.healthTimer) {
+      clearInterval(this.healthTimer);
+      this.healthTimer = undefined;
     }
   }
   async init() {
@@ -219,10 +423,15 @@ export class BrowserConnection {
       throw error;
     }
     this.epoch++;
+    this.clearReconnectTimer();
+    this.reconnectAttempt = 0;
     this.pending = undefined;
     this.opening = undefined;
     await this.disconnect();
     this.endpoint = endpoint;
+    if (this.autoMonitorActive) {
+      void this.tryAutoAttach();
+    }
     return this.settings();
   }
   private raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -250,7 +459,10 @@ export class BrowserConnection {
         selectRegularContext(this.browser),
         signal,
       );
-      if (existing) return existing;
+      if (existing) {
+        this.context = existing;
+        return existing;
+      }
     }
     if (this.pending) return this.raceSignal(this.pending, signal);
     const myEpoch = this.epoch;
@@ -360,12 +572,13 @@ export class BrowserConnection {
       );
     }
     this.browser = browser;
+    this.context = context;
+    this.clearReconnectTimer();
+    this.reconnectAttempt = 0;
     browser.once?.("disconnected", () => {
-      if (this.browser === browser) {
-        this.browser = undefined;
-        this.emitDisconnect();
-      }
+      this.handleUnexpectedDisconnect(browser);
     });
+    this.emitConnect(context);
     return context;
   }
   private async activeSocket(endpoint: URL): Promise<string | undefined> {
@@ -452,6 +665,9 @@ export class BrowserConnection {
       "--remote-debugging-address=127.0.0.1",
       "--no-first-run",
       "--no-default-browser-check",
+      "--disable-background-timer-throttling",
+      "--disable-backgrounding-occluded-windows",
+      "--disable-renderer-backgrounding",
       ...(this.launchOptions.headless
         ? ["--headless=new", "--no-sandbox"]
         : []),
@@ -492,8 +708,10 @@ export class BrowserConnection {
   }
   async disconnect() {
     // A CDP-attached Browser.close disconnects Playwright; it does not close Chrome.
+    this.clearReconnectTimer();
     const browser = this.browser;
     this.browser = undefined;
+    this.context = undefined;
     await browser?.close().catch(() => {});
     if (browser) this.emitDisconnect();
   }

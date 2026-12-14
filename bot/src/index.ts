@@ -66,6 +66,7 @@ export async function startBot(
       `Warning: Could not read saved notifier settings (${(error as Error).message}). Using default alerts.`,
     );
   }
+  const useConnection = !(headless && !options.browserConnection);
   const runner = new BotRunner(
     new TaskStore(resolve(data, "tasks.json")),
     new DiscoveryService(
@@ -75,13 +76,14 @@ export async function startBot(
       () => demoSandbox.getBaseUrl(),
     ),
     new BrowserDriver(resolve(data, "browser-profile"), headless, {
-      ...(headless && !options.browserConnection
-        ? {}
-        : { connection: browserConnection }),
+      ...(useConnection ? { connection: browserConnection } : {}),
       credentials,
     }),
   );
   await runner.init();
+  if (useConnection) {
+    browserConnection.startAutoMonitor();
+  }
   const { server, closeEvents } = createBotServer(runner, {
     staticDirectory: resolve(root, "dashboard/dist"),
     ...options,
@@ -134,6 +136,7 @@ export async function startBot(
     unsubscribeTerminal?.();
     unsubscribeTerminal = undefined;
     closeEvents();
+    browserConnection.stopAutoMonitor();
     await inventory.stop();
     server.closeIdleConnections?.();
     const forceCloseTimer = setTimeout(() => {

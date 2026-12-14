@@ -56,7 +56,10 @@ export class BotRunner {
     private discovery: DiscoveryPort,
     readonly browser: BrowserPort,
   ) {
-    this.unsubscribeBrowser = this.browser.onDisconnect?.(() => {
+    const subscribeBrowser =
+      this.browser.onStatusChange?.bind(this.browser) ||
+      this.browser.onDisconnect?.bind(this.browser);
+    this.unsubscribeBrowser = subscribeBrowser?.(() => {
       if (!this.shuttingDown) this.emit();
     });
   }

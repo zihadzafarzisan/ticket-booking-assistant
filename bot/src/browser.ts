@@ -36,6 +36,7 @@ export type BrowserHandoff = Handoff;
 export interface BrowserPort {
   status(): BrowserStatus;
   onDisconnect?(listener: () => void): () => void;
+  onStatusChange?(listener: () => void): () => void;
   openSession(connectOnly?: boolean): Promise<void>;
   refreshPage?(
     taskId: string,
@@ -231,8 +232,11 @@ export class BrowserDriver implements BrowserPort {
   >();
   private bookingQueue: Promise<unknown> = Promise.resolve();
   private disconnectListeners = new Set<() => void>();
+  private statusListeners = new Set<() => void>();
   private attachedPages = new WeakSet<Page>();
+  private attachedContexts = new WeakSet<BrowserContext>();
   private connectionUnsubscribe?: () => void;
+  private connectionConnectUnsubscribe?: () => void;
 
   constructor(
     private profilePath: string,
@@ -242,16 +246,42 @@ export class BrowserDriver implements BrowserPort {
       credentials?: CredentialStore;
     } = {},
   ) {
-    this.attachConnectionDisconnect();
+    this.attachConnectionListeners();
   }
 
-  private attachConnectionDisconnect() {
+  private attachConnectionListeners() {
     this.connectionUnsubscribe?.();
     this.connectionUnsubscribe = undefined;
+    this.connectionConnectUnsubscribe?.();
+    this.connectionConnectUnsubscribe = undefined;
     if (this.options.connection?.onDisconnect) {
       this.connectionUnsubscribe = this.options.connection.onDisconnect(() => {
         this.handleContextDisconnected(this.context);
       });
+    }
+    if (this.options.connection?.onConnect) {
+      this.connectionConnectUnsubscribe = this.options.connection.onConnect(
+        (context) => {
+          this.adoptContext(context);
+        },
+      );
+    }
+  }
+
+  private adoptContext(context: BrowserContext) {
+    const changed = this.context !== context;
+    this.context = context;
+    if (!this.attachedContexts.has(context)) {
+      this.attachedContexts.add(context);
+      context.on?.("close", () => {
+        this.handleContextDisconnected(context);
+      });
+      context.browser?.()?.once?.("disconnected", () => {
+        this.handleContextDisconnected(context);
+      });
+    }
+    if (changed) {
+      this.emitStatusChange();
     }
   }
 
@@ -262,6 +292,23 @@ export class BrowserDriver implements BrowserPort {
     };
   }
 
+  onStatusChange(listener: () => void): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  private emitStatusChange() {
+    for (const listener of this.statusListeners) {
+      try {
+        listener();
+      } catch {
+        /* ignore subscriber errors */
+      }
+    }
+  }
+
   private emitDisconnect() {
     for (const listener of this.disconnectListeners) {
       try {
@@ -270,6 +317,7 @@ export class BrowserDriver implements BrowserPort {
         /* ignore subscriber errors */
       }
     }
+    this.emitStatusChange();
   }
 
   private handleContextDisconnected(context?: BrowserContext) {
@@ -281,6 +329,25 @@ export class BrowserDriver implements BrowserPort {
     this.selections.clear();
     this.watchLoginAttempts.clear();
     this.emitDisconnect();
+  }
+
+  /**
+   * Closes a page safely. In regular/external Chrome mode, never close the very last
+   * open tab (closing the last tab exits Chrome on Windows and drops the CDP session);
+   * navigate it to about:blank instead so Chrome stays alive with CDP listening.
+   */
+  private async safeClosePage(page: Page) {
+    if (page.isClosed()) return;
+    if (this.options.connection && this.context) {
+      const openPages = this.context
+        .pages()
+        .filter((candidate) => !candidate.isClosed());
+      if (openPages.length <= 1) {
+        await page.goto("about:blank", { timeout: 3000 }).catch(() => {});
+        return;
+      }
+    }
+    await page.close().catch(() => {});
   }
 
   private preparePage(page: Page) {
@@ -307,6 +374,12 @@ export class BrowserDriver implements BrowserPort {
   }
 
   status(): BrowserStatus {
+    if (!this.context && this.options.connection?.isConnected()) {
+      const liveContext = this.options.connection.currentContext?.();
+      if (liveContext) {
+        this.adoptContext(liveContext);
+      }
+    }
     const browserConnected = this.context?.browser?.()?.isConnected() ?? true;
     const connectionAlive = this.options.connection
       ? this.options.connection.isConnected()
@@ -361,14 +434,8 @@ export class BrowserDriver implements BrowserPort {
             headless: this.headless,
             viewport: null,
           });
-      this.context = context;
-      this.attachConnectionDisconnect();
-      context.on?.("close", () => {
-        this.handleContextDisconnected(context);
-      });
-      context.browser?.()?.once?.("disconnected", () => {
-        this.handleContextDisconnected(context);
-      });
+      this.attachConnectionListeners();
+      this.adoptContext(context);
       return context;
     })();
     this.launching = launching;
@@ -428,7 +495,7 @@ export class BrowserDriver implements BrowserPort {
           timeout: 30_000,
         });
       } catch (error) {
-        await page.close().catch(() => {});
+        await this.safeClosePage(page);
         throw error;
       }
     } else {
@@ -499,7 +566,7 @@ export class BrowserDriver implements BrowserPort {
       });
     } catch (error) {
       this.pages.delete(key);
-      await opened.close().catch(() => {});
+      await this.safeClosePage(opened);
       throw error;
     }
     await this.raiseWindow(opened);
@@ -568,7 +635,7 @@ export class BrowserDriver implements BrowserPort {
     if (!page || page.isClosed()) {
       const created = await context.newPage();
       if (signal.aborted) {
-        await created.close().catch(() => {});
+        await this.safeClosePage(created);
         signal.throwIfAborted();
       }
       page = created;
@@ -1044,7 +1111,7 @@ export class BrowserDriver implements BrowserPort {
     if (!page || page.isClosed() || this.isPageOwnedByOtherTask(page, taskId)) {
       const created = await context.newPage();
       if (signal.aborted) {
-        await created.close().catch(() => {});
+        await this.safeClosePage(created);
         signal.throwIfAborted();
       }
       page = created;
@@ -1622,7 +1689,7 @@ export class BrowserDriver implements BrowserPort {
       ) {
         continue;
       }
-      await page.close().catch(() => {});
+      await this.safeClosePage(page);
       this.pages.delete(key);
       this.selections.delete(key);
     }
@@ -1633,15 +1700,21 @@ export class BrowserDriver implements BrowserPort {
       !paymentPages.has(watch) &&
       !isCheckoutOrPaymentUrl(watch.url())
     ) {
-      await watch.close().catch(() => {});
+      await this.safeClosePage(watch);
     }
   }
 
   async close() {
     this.connectionUnsubscribe?.();
     this.connectionUnsubscribe = undefined;
-    if (this.options.connection) await this.options.connection.disconnect();
-    else await this.context?.close().catch(() => {});
+    this.connectionConnectUnsubscribe?.();
+    this.connectionConnectUnsubscribe = undefined;
+    if (this.options.connection) {
+      this.options.connection.stopAutoMonitor?.();
+      await this.options.connection.disconnect();
+    } else {
+      await this.context?.close().catch(() => {});
+    }
     this.context = undefined;
     this.pages.clear();
     this.watchPages.clear();
