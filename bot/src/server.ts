@@ -95,6 +95,7 @@ export function createBotServer(
   options: ServerOptions = {},
 ) {
   const connections = new Set<{ res: ServerResponse; cleanup: () => void }>();
+  let closing = false;
   const server = createServer(async (req, res) => {
     try {
       const host = req.headers.host || "";
@@ -225,6 +226,11 @@ export function createBotServer(
           return;
         }
         if (req.method === "GET" && route === "/api/events") {
+          if (closing) {
+            res.writeHead(503, { Connection: "close" });
+            res.end();
+            return;
+          }
           res.writeHead(200, {
             "Content-Type": "text/event-stream",
             "Cache-Control": "no-cache",
@@ -692,13 +698,18 @@ export function createBotServer(
     }
   });
   const closeAllEvents = () => {
+    closing = true;
     for (const entry of [...connections]) {
       entry.cleanup();
-      if (!entry.res.destroyed && !entry.res.writableEnded) {
-        entry.res.end();
+      if (!entry.res.destroyed) {
+        if (!entry.res.writableEnded) {
+          entry.res.end();
+        }
+        entry.res.destroy();
       }
     }
     connections.clear();
+    server.closeIdleConnections?.();
   };
   server.on("close", closeAllEvents);
   return {

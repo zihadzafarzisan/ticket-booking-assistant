@@ -527,6 +527,8 @@ async function observeInitialPageSettle(
           }
 
           let done = false;
+          const cancelKey = "__cinebotCancelSettle";
+          const win = window as unknown as Record<string, (() => void) | undefined>;
           const finish = (
             outcome: "seats" | "queue" | "captcha" | "timeout",
           ) => {
@@ -535,8 +537,12 @@ async function observeInitialPageSettle(
             observer.disconnect();
             clearTimeout(timer);
             clearInterval(storagePoll);
+            if (win[cancelKey] === cancel) delete win[cancelKey];
             resolve(outcome);
           };
+          const cancel = () => finish("timeout");
+          win[cancelKey]?.();
+          win[cancelKey] = cancel;
 
           const observer = new MutationObserver(() => {
             const found = check();
@@ -577,7 +583,20 @@ async function observeInitialPageSettle(
       reject(signal.reason);
       return;
     }
-    const onAbort = () => reject(signal.reason);
+    const onAbort = () => {
+      if (!page.isClosed()) {
+        void page
+          .evaluate(() => {
+            const win = window as unknown as Record<
+              string,
+              (() => void) | undefined
+            >;
+            win.__cinebotCancelSettle?.();
+          })
+          .catch(() => {});
+      }
+      reject(signal.reason);
+    };
     signal.addEventListener("abort", onAbort, { once: true });
     evalPromise.then(
       (res) => {
@@ -726,13 +745,19 @@ async function observeQueueMutationSlice(
           }
 
           let done = false;
+          const cancelKey = "__cinebotCancelQueueSlice";
+          const win = window as unknown as Record<string, (() => void) | undefined>;
           const finish = (ev: QueueSliceEvent) => {
             if (done) return;
             done = true;
             observer.disconnect();
             clearTimeout(timer);
+            if (win[cancelKey] === cancel) delete win[cancelKey];
             resolve(ev);
           };
+          const cancel = () => finish("tick");
+          win[cancelKey]?.();
+          win[cancelKey] = cancel;
 
           const observer = new MutationObserver(() => {
             const ev = inspect();
@@ -769,7 +794,20 @@ async function observeQueueMutationSlice(
       reject(signal.reason);
       return;
     }
-    const onAbort = () => reject(signal.reason);
+    const onAbort = () => {
+      if (!page.isClosed()) {
+        void page
+          .evaluate(() => {
+            const win = window as unknown as Record<
+              string,
+              (() => void) | undefined
+            >;
+            win.__cinebotCancelQueueSlice?.();
+          })
+          .catch(() => {});
+      }
+      reject(signal.reason);
+    };
     signal.addEventListener("abort", onAbort, { once: true });
     evalPromise.then(
       (res) => {
@@ -1060,16 +1098,31 @@ export class BrowserDriver implements BrowserPort {
    */
   private async safeClosePage(page: Page) {
     if (page.isClosed()) return;
+    this.queuedPages.delete(page);
+    this.queueAdmittedPages.delete(page);
     if (this.options.connection && this.context) {
       const openPages = this.context
         .pages()
         .filter((candidate) => !candidate.isClosed());
       if (openPages.length <= 1) {
-        await page.goto("about:blank", { timeout: 3000 }).catch(() => {});
+        await page
+          .goto("about:blank", { timeout: 2000, waitUntil: "commit" })
+          .catch(() => {});
         return;
       }
     }
-    await page.close().catch(() => {});
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        page.close().catch(() => {}),
+        new Promise<void>((resolve) => {
+          timeoutId = setTimeout(resolve, 2000);
+          timeoutId.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
   }
 
   private preparePage(page: Page) {
@@ -1463,9 +1516,31 @@ export class BrowserDriver implements BrowserPort {
         !skipNavigation && (createdNewPage || !sameTargetPage(previousUrl, url));
 
       if (!skipNavigation && !this.queuedPages.has(page)) {
-        const response = sameTargetPage(page.url(), url)
-          ? await page.reload({ waitUntil: "domcontentloaded", timeout: 8000 })
-          : await page.goto(url, { waitUntil: "domcontentloaded", timeout: 10_000 });
+        signal.throwIfAborted();
+        const navPromise = sameTargetPage(page.url(), url)
+          ? page.reload({ waitUntil: "domcontentloaded", timeout: 8000 })
+          : page.goto(url, { waitUntil: "domcontentloaded", timeout: 10_000 });
+        navPromise.catch(() => {});
+        const response = await new Promise<
+          Awaited<typeof navPromise> | undefined
+        >((resolve, reject) => {
+          if (signal.aborted) {
+            reject(signal.reason);
+            return;
+          }
+          const onAbort = () => reject(signal.reason);
+          signal.addEventListener("abort", onAbort, { once: true });
+          navPromise.then(
+            (res) => {
+              signal.removeEventListener("abort", onAbort);
+              resolve(res);
+            },
+            (err) => {
+              signal.removeEventListener("abort", onAbort);
+              reject(err);
+            },
+          );
+        });
         signal.throwIfAborted();
 
         if (response && response.status() >= 500) {
@@ -2861,8 +2936,19 @@ export class BrowserDriver implements BrowserPort {
     if (this.options.connection) {
       this.options.connection.stopAutoMonitor?.();
       await this.options.connection.disconnect();
-    } else {
-      await this.context?.close().catch(() => {});
+    } else if (this.context) {
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          this.context.close().catch(() => {}),
+          new Promise<void>((resolve) => {
+            timeoutId = setTimeout(resolve, 5000);
+            timeoutId.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
     }
     this.context = undefined;
     this.pages.clear();

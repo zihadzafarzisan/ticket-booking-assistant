@@ -452,7 +452,8 @@ it("never closes the last remaining tab in regular Chrome mode when cancelling a
   await driver.cancel("task-only-tab");
   expect(singlePage.close).not.toHaveBeenCalled();
   expect(singlePage.goto).toHaveBeenCalledWith("about:blank", {
-    timeout: 3000,
+    timeout: 2000,
+    waitUntil: "commit",
   });
 
   // With a second open tab present, cancelling closes the task's tab normally.
