@@ -12,6 +12,7 @@ import {
 export type NotificationKind =
   | "seats_found"
   | "seats_reserved"
+  | "queue_entered"
   | "attention_needed"
   | "test";
 
@@ -271,6 +272,7 @@ interface TrackedNotifyState {
   lastSeatsFoundAt?: number;
   reservedKey?: string;
   attentionKey?: string;
+  queueKey?: string;
 }
 
 function summarizeTaskSeats(task: BotTask): string[] {
@@ -547,6 +549,7 @@ export class BotNotifier {
         prev.lastSeatsFoundAt = undefined;
         prev.reservedKey = undefined;
         prev.attentionKey = undefined;
+        prev.queueKey = undefined;
         continue;
       }
 
@@ -614,7 +617,28 @@ export class BotNotifier {
         }
       }
 
-      // 3. Manual handoff needed (login / CAPTCHA / checkout blocked)
+      // 3. Virtual queue entered (no-refresh holding mode)
+      if (task.pageRefreshState === "in_queue") {
+        const queueKey = `${task.lastPageUrl || task.id}:in_queue`;
+        if (prev.queueKey !== queueKey) {
+          prev.queueKey = queueKey;
+          const where = showInfo ? ` (${showInfo})` : "";
+          void this.notify({
+            kind: "queue_entered",
+            title: `In Cineplex Queue: ${task.input.movieName}`,
+            message: `${task.queueStatus || "Holding your place in the virtual queue without refreshing."}${where} Seats will lock automatically when admitted.`,
+            movieName: task.input.movieName,
+            seats,
+            showInfo,
+            url: task.lastPageUrl || task.results[0]?.showtime.bookingUrl,
+            timestamp: this.now().toISOString(),
+          }).catch(() => {});
+        }
+      } else {
+        prev.queueKey = undefined;
+      }
+
+      // 4. Manual handoff needed (login / CAPTCHA / checkout blocked)
       if (task.status === "awaiting_user") {
         const handoff = task.results.find((r) => r.handoff)?.handoff;
         if (handoff) {
@@ -653,6 +677,9 @@ export class BotNotifier {
         (r) => r.handoff?.status === "awaiting_payment",
       )?.handoff;
       state.reservedKey = `${handoff?.selectedSeats.join(",") || summarizeTaskSeats(task).join(",")}:${handoff?.url || ""}`;
+    }
+    if (task.pageRefreshState === "in_queue") {
+      state.queueKey = `${task.lastPageUrl || task.id}:in_queue`;
     }
     if (task.status === "awaiting_user") {
       const handoff = task.results.find((r) => r.handoff)?.handoff;

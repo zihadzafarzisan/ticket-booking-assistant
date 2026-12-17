@@ -4,7 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright";
 import { isPaymentGatewayUrl, openPaymentGateway } from "./payment-handoff";
-import { BrowserDriver, sameTargetPage } from "./browser";
+import {
+  BrowserDriver,
+  classifyWaitingRoom,
+  detectWaitingRoom,
+  sameTargetPage,
+  type QueueStateUpdate,
+} from "./browser";
 import { validateTask } from "./contracts";
 import type { Showtime } from "../../packages/core/src";
 
@@ -535,5 +541,557 @@ describe("stale pre-selected seat auto-clear and checkout conflict fallback", ()
     expect(res.status).toBe("awaiting_payment");
     expect(res.selectedSeats.sort()).toEqual(["A18", "A19"]);
     expect(res.url).toContain("/checkout?seats=");
+  }, 20_000);
+
+  it("classifies Star Cineplex TenantWaitingRoom, generic queues, CAPTCHA/Turnstile, and live seat maps accurately", () => {
+    // 1. Star Cineplex TenantWaitingRoom live queue (same URL /shows/<id>/seats)
+    const liveQueue = classifyWaitingRoom(
+      "https://starcineplex.com/shows/show-doomsday/seats",
+      "You are in the queue\nKeep this page open. You will go to the seat map automatically when it is your turn.\nUp to about 3 minutes",
+      {
+        hasWaitingRoomTestId: true,
+        waitingRoomKind: "queue",
+        waitingRoomPosition: "#42",
+      },
+    );
+    expect(liveQueue.inQueue).toBe(true);
+    expect(liveQueue.isCaptcha).toBe(false);
+    expect(liveQueue.queueStatus).toContain("#42");
+    expect(liveQueue.queueStatus).toContain("3 minutes");
+
+    // 2. Star Cineplex pre-sale holding room
+    const holding = classifyWaitingRoom(
+      "https://starcineplex.com/shows/show-doomsday/seats",
+      "Time until the sale opens\nKeep this page open to keep your place in the draw.",
+      {
+        hasWaitingRoomTestId: true,
+        waitingRoomKind: "holding",
+        waitingRoomOpensAt: "Opens at 11:00 AM",
+        waitingRoomCountdown: "04:12",
+      },
+    );
+    expect(holding.inQueue).toBe(true);
+    expect(holding.isCaptcha).toBe(false);
+    expect(holding.queueStatus).toContain("Pre-sale holding room");
+    expect(holding.queueStatus).toContain("04:12");
+
+    // 3. Generic URL + text queue page
+    const generic = classifyWaitingRoom(
+      "https://starcineplex.com/queue?show=doomsday",
+      "You are in the queue — do not refresh\nEstimated wait time: 2 minutes",
+    );
+    expect(generic.inQueue).toBe(true);
+    expect(generic.isCaptcha).toBe(false);
+    expect(generic.queueStatus).toContain("Estimated wait time: 2 minutes");
+
+    // 4. Strict safety: Turnstile / CAPTCHA inside waiting room is NEVER a passive queue
+    const turnstile = classifyWaitingRoom(
+      "https://starcineplex.com/shows/show-doomsday/seats",
+      "You are in the queue\nVerify you are human",
+      { hasCaptcha: true, hasWaitingRoomTestId: true, waitingRoomKind: "queue" },
+    );
+    expect(turnstile.inQueue).toBe(false);
+    expect(turnstile.isCaptcha).toBe(true);
+
+    // 5. Normal live seat map (even with a "do not refresh" checkout tip) is NOT a queue
+    const seatMap = classifyWaitingRoom(
+      "https://starcineplex.com/shows/show-doomsday/seats",
+      "Select your seats. Do not refresh while paying.",
+      { hasSeats: true },
+    );
+    expect(seatMap.inQueue).toBe(false);
+    expect(seatMap.isCaptcha).toBe(false);
+  });
+
+  it("holds a watch tab in Star Cineplex's in-place TenantWaitingRoom with 0 reloads and instantly locks exact seats upon admission", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cinebot-inplace-queue-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const context = await chromium.launchPersistentContext(
+      join(dir, "profile"),
+      { headless: true },
+    );
+    cleanups.push(() => context.close());
+
+    let seatPageLoads = 0;
+    await context.route("https://starcineplex.com/**", (route) => {
+      const parsed = new URL(route.request().url());
+      if (parsed.pathname === "/checkout") {
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body><h1>Checkout (${parsed.searchParams.get("seats")})</h1></body></html>`,
+        });
+      }
+      seatPageLoads++;
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html><body>
+          <div id="root">
+            <div data-testid="waiting-room">
+              <h1>You are in the queue</h1>
+              <p>Keep this page open. You will go to the seat map automatically when it is your turn.</p>
+              <div data-testid="waiting-room-position">#17</div>
+              <p>Up to about 1 minute</p>
+            </div>
+          </div>
+          <script>
+            // Simulate Star Cineplex TenantWaitingRoom unmounting in-place and mounting seats after 350ms
+            setTimeout(() => {
+              document.getElementById('root').innerHTML =
+                '<div style="display:flex;gap:8px">' +
+                ['E4','E5','E6','E7'].map((id) =>
+                  '<button type="button" role="gridcell" aria-selected="false" data-seat-id="' + id + '" data-seat-state="available">' + id + '</button>'
+                ).join('') +
+                '</div><div id="bar"></div>';
+              document.querySelectorAll('[data-seat-id]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                  const next = btn.getAttribute('aria-selected') !== 'true';
+                  btn.setAttribute('aria-selected', String(next));
+                  const sel = Array.from(document.querySelectorAll('[aria-selected="true"]')).map((b) => b.getAttribute('data-seat-id'));
+                  document.getElementById('bar').innerHTML = sel.length
+                    ? '<button type="button" onclick="location.href=\\'/checkout?seats=' + encodeURIComponent(sel.join(',')) + '\\'">Continue</button>'
+                    : '';
+                });
+              });
+            }, 350);
+          </script>
+        </body></html>`,
+      });
+    });
+
+    const driver = new BrowserDriver(join(dir, "unused"), true, {
+      queuePollIntervalMs: 50,
+    });
+    Object.assign(driver, { context });
+
+    const show: Showtime = {
+      id: "show-doomsday-inplace",
+      movie: { id: "m-doomsday", title: "Avengers: Doomsday" },
+      cinema: { id: "star-cineplex", name: "Star Cineplex (Bashundhara City)", location: "Dhaka" },
+      hall: { id: "h5", name: "Hall 5 (VIP)", screenType: "2d", capacity: 113 },
+      date: "2099-12-18",
+      time: "19:30",
+      screenType: "2d",
+      price: 900,
+      currency: "BDT",
+      availableSeats: 4,
+      totalSeats: 113,
+      bookingUrl: "https://starcineplex.com/shows/show-doomsday-inplace/seats",
+    };
+    const taskInput = validateTask({
+      movieName: "Avengers: Doomsday",
+      targetDate: "2099-12-18",
+      requiredSeats: 2,
+      mode: "monitor",
+      source: "live",
+      allowedRows: ["E"],
+      targetSeats: ["E5", "E6"],
+      exactSeatsOnly: true,
+    });
+    const signal = new AbortController().signal;
+
+    // 1st refreshPage opens tab -> enters TenantWaitingRoom (load #1)
+    const tick1 = await driver.refreshPage("task-inplace", show.bookingUrl, taskInput, signal);
+    expect(tick1.inQueue).toBe(true);
+    expect(tick1.dropDetected).toBe(false);
+    expect(tick1.queueStatus).toContain("#17");
+    expect(seatPageLoads).toBe(1);
+
+    // 2nd refreshPage while still in queue -> MUST NOT reload (still load #1!)
+    const tick2 = await driver.refreshPage("task-inplace", show.bookingUrl, taskInput, signal);
+    expect(tick2.inQueue).toBe(true);
+    expect(tick2.reloaded).toBe(false);
+    expect(seatPageLoads).toBe(1);
+
+    // Wait for in-place admission -> 3rd refreshPage detects live seats with ZERO reload!
+    await new Promise((done) => setTimeout(done, 420));
+    const tick3 = await driver.refreshPage("task-inplace", show.bookingUrl, taskInput, signal);
+    expect(tick3.inQueue).toBe(false);
+    expect(tick3.reloaded).toBe(false);
+    expect(tick3.dropDetected).toBe(true);
+    expect(tick3.availableTargetSeats).toEqual(["E5", "E6"]);
+    expect(seatPageLoads).toBe(1);
+
+    // reserve() reuses the admitted watch tab with ZERO extra reloads and locks E5, E6!
+    const handoff = await driver.reserve("task-inplace", show, taskInput, signal);
+    expect(handoff.status).toBe("awaiting_payment");
+    expect(handoff.selectedSeats.sort()).toEqual(["E5", "E6"]);
+    expect(handoff.url).toContain("/checkout?seats=");
+    expect(seatPageLoads).toBe(1);
+  }, 20_000);
+
+  it("sits in redirect virtual queues in parallel across 2 missions with 0 reloads, emits queue updates, and hands off Turnstile immediately", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cinebot-parallel-queue-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const context = await chromium.launchPersistentContext(
+      join(dir, "profile"),
+      { headless: true },
+    );
+    cleanups.push(() => context.close());
+
+    const queueLoads = new Map<string, number>();
+    const seatLoads = new Map<string, number>();
+
+    await context.route("https://starcineplex.com/**", (route) => {
+      const parsed = new URL(route.request().url());
+      if (parsed.pathname === "/checkout") {
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body><h1>Checkout (${parsed.searchParams.get("seats")})</h1></body></html>`,
+        });
+      }
+      if (parsed.pathname === "/queue") {
+        const showId = parsed.searchParams.get("show") || "unknown";
+        queueLoads.set(showId, (queueLoads.get(showId) || 0) + 1);
+        const delayMs = showId === "show-slow" ? 650 : 180;
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body>
+            <h1>You are in the queue — do not refresh</h1>
+            <p>Estimated wait time: ${delayMs}ms</p>
+            <script>
+              setTimeout(() => {
+                window.location.href = '/shows/${showId}/seats?admitted=1';
+              }, ${delayMs});
+            </script>
+          </body></html>`,
+        });
+      }
+      const match = parsed.pathname.match(/^\/shows\/([^/]+)\/seats/);
+      if (match) {
+        const showId = match[1];
+        if (showId === "show-turnstile") {
+          queueLoads.set(showId, (queueLoads.get(showId) || 0) + 1);
+          return route.fulfill({
+            contentType: "text/html",
+            body: `<!doctype html><html><body>
+              <div data-testid="waiting-room">
+                <h1>You are in the queue</h1>
+                <div data-testid="waiting-room-turnstile" style="width:300px;height:65px">Turnstile challenge</div>
+              </div>
+            </body></html>`,
+          });
+        }
+        if (parsed.searchParams.get("admitted") !== "1") {
+          return route.fulfill({
+            status: 200,
+            contentType: "text/html",
+            body: `<!doctype html><html><head><script>window.location.replace('/queue?show=${showId}');</script></head><body>Redirecting to queue...</body></html>`,
+          });
+        }
+        seatLoads.set(showId, (seatLoads.get(showId) || 0) + 1);
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body>
+            <div style="display:flex;gap:8px">
+              <button type="button" role="gridcell" aria-selected="false" data-seat-id="E5" data-seat-state="available">E5</button>
+              <button type="button" role="gridcell" aria-selected="false" data-seat-id="E6" data-seat-state="available">E6</button>
+            </div>
+            <div id="bar"></div>
+            <script>
+              document.querySelectorAll('[data-seat-id]').forEach((btn) => {
+                btn.addEventListener('click', () => {
+                  const next = btn.getAttribute('aria-selected') !== 'true';
+                  btn.setAttribute('aria-selected', String(next));
+                  const sel = Array.from(document.querySelectorAll('[aria-selected="true"]')).map((b) => b.getAttribute('data-seat-id'));
+                  document.getElementById('bar').innerHTML = sel.length
+                    ? '<button type="button" onclick="location.href=\\'/checkout?seats=' + encodeURIComponent(sel.join(',')) + '\\'">Continue</button>'
+                    : '';
+                });
+              });
+            </script>
+          </body></html>`,
+        });
+      }
+      return route.fulfill({ status: 404, body: "not found" });
+    });
+
+    const driver = new BrowserDriver(join(dir, "unused"), true, {
+      queuePollIntervalMs: 50,
+    });
+    Object.assign(driver, { context });
+
+    const makeShow = (id: string): Showtime => ({
+      id,
+      movie: { id: "m-doomsday", title: "Avengers: Doomsday" },
+      cinema: { id: "star-cineplex", name: "Star Cineplex", location: "Dhaka" },
+      hall: { id: "h1", name: "Hall 1", screenType: "3d", capacity: 100 },
+      date: "2099-12-18",
+      time: "19:30",
+      screenType: "3d",
+      price: 700,
+      currency: "BDT",
+      availableSeats: 2,
+      totalSeats: 100,
+      bookingUrl: `https://starcineplex.com/shows/${id}/seats`,
+    });
+    const taskInput = validateTask({
+      movieName: "Avengers: Doomsday",
+      targetDate: "2099-12-18",
+      requiredSeats: 2,
+      source: "live",
+      allowedRows: ["E"],
+      targetSeats: ["E5", "E6"],
+      exactSeatsOnly: true,
+    });
+    const signal = new AbortController().signal;
+
+    const slowEvents: QueueStateUpdate[] = [];
+    const fastEvents: QueueStateUpdate[] = [];
+    const completionOrder: string[] = [];
+
+    const [slowRes, fastRes] = await Promise.all([
+      driver
+        .reserve("task-slow", makeShow("show-slow"), taskInput, signal, {
+          onQueueState: (e) => slowEvents.push(e),
+        })
+        .then((r) => {
+          completionOrder.push("slow");
+          return r;
+        }),
+      driver
+        .reserve("task-fast", makeShow("show-fast"), taskInput, signal, {
+          onQueueState: (e) => fastEvents.push(e),
+        })
+        .then((r) => {
+          completionOrder.push("fast");
+          return r;
+        }),
+    ]);
+
+    // Fast mission MUST complete BEFORE slow mission (proving parallel queue wait outside bookingQueue!)
+    expect(completionOrder).toEqual(["fast", "slow"]);
+    expect(fastRes.status).toBe("awaiting_payment");
+    expect(fastRes.selectedSeats.sort()).toEqual(["E5", "E6"]);
+    expect(slowRes.status).toBe("awaiting_payment");
+    expect(slowRes.selectedSeats.sort()).toEqual(["E5", "E6"]);
+
+    // Exact 1 load on /queue and 1 load on /shows/.../seats (0 extra reloads!)
+    expect(queueLoads.get("show-slow")).toBe(1);
+    expect(queueLoads.get("show-fast")).toBe(1);
+    expect(seatLoads.get("show-slow")).toBe(1);
+    expect(seatLoads.get("show-fast")).toBe(1);
+    expect(slowEvents.some((e) => e.inQueue)).toBe(true);
+    expect(slowEvents.at(-1)?.inQueue).toBe(false);
+    expect(fastEvents.some((e) => e.inQueue)).toBe(true);
+    expect(fastEvents.at(-1)?.inQueue).toBe(false);
+
+    // Waiting-room Turnstile triggers immediate captcha_required handoff with 0 reloads
+    const turnstileRes = await driver.reserve(
+      "task-turnstile",
+      makeShow("show-turnstile"),
+      taskInput,
+      signal,
+    );
+    expect(turnstileRes.status).toBe("awaiting_user");
+    expect(turnstileRes.reason).toBe("captcha_required");
+    expect(queueLoads.get("show-turnstile")).toBe(1);
+  }, 20_000);
+
+  it("never reloads a slow-mounting TenantWaitingRoom (600ms async probe) and reacts via MutationObserver to lock seats and forward to SSLCommerz", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cinebot-slow-wr-fast-lock-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const context = await chromium.launchPersistentContext(
+      join(dir, "profile"),
+      { headless: true },
+    );
+    cleanups.push(() => context.close());
+
+    let seatPageLoads = 0;
+    let measuredAdmitToClickMs: number | undefined;
+    await context.route("https://securepay.sslcommerz.com/**", (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html><html><body><h1>SSLCommerz Hosted Gateway</h1></body></html>",
+      }),
+    );
+
+    await context.route("https://starcineplex.com/**", (route) => {
+      const parsed = new URL(route.request().url());
+      if (parsed.pathname === "/checkout") {
+        const ms = Number(parsed.searchParams.get("ms"));
+        if (Number.isFinite(ms) && ms >= 0) measuredAdmitToClickMs = ms;
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html><body>
+            <h1>Checkout (${parsed.searchParams.get("seats")})</h1>
+            <button type="button" onclick="location.href='https://securepay.sslcommerz.com/gwprocess/v4/gw.php?tx=fast'">Pay with SSLCommerz</button>
+          </body></html>`,
+        });
+      }
+      seatPageLoads++;
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html><body>
+          <div id="root"><p>Loading showtime...</p></div>
+          <script>
+            // Simulate Star Cineplex GET /api/queue/<id>/active taking 600ms before mounting TenantWaitingRoom
+            setTimeout(() => {
+              document.getElementById('root').innerHTML =
+                '<div data-testid="waiting-room">' +
+                '<h1>You are in the queue</h1>' +
+                '<div data-testid="waiting-room-position">#9</div>' +
+                '<p>Keep this page open. You will go to the seat map automatically when it is your turn.</p>' +
+                '</div>';
+              // Admit into live seat map 350ms after queue mounts
+              setTimeout(() => {
+                window.__admittedAt = performance.now();
+                document.getElementById('root').innerHTML =
+                  '<div style="display:flex;gap:8px">' +
+                  ['E4','E5','E6','E7'].map((id) =>
+                    '<button type="button" role="gridcell" aria-selected="false" data-seat-id="' + id + '" data-seat-state="available">' + id + '</button>'
+                  ).join('') +
+                  '</div><div id="bar"></div>';
+                document.querySelectorAll('[data-seat-id]').forEach((btn) => {
+                  btn.addEventListener('click', () => {
+                    if (!window.__firstSeatClickAt) {
+                      window.__firstSeatClickAt = performance.now();
+                      window.sessionStorage.setItem('admitToClickMs', String(Math.round((window.__firstSeatClickAt - window.__admittedAt) * 10) / 10));
+                    }
+                    const next = btn.getAttribute('aria-selected') !== 'true';
+                    btn.setAttribute('aria-selected', String(next));
+                    btn.setAttribute('data-seat-state', next ? 'selected' : 'available');
+                    const sel = Array.from(document.querySelectorAll('[aria-selected="true"]')).map((b) => b.getAttribute('data-seat-id'));
+                    document.getElementById('bar').innerHTML = sel.length
+                      ? '<button type="button" onclick="location.href=\\'/checkout?seats=' + encodeURIComponent(sel.join(',')) + '&ms=' + encodeURIComponent(window.sessionStorage.getItem('admitToClickMs') || '') + '\\'">Continue</button>'
+                      : '';
+                  });
+                });
+              }, 350);
+            }, 600);
+          </script>
+        </body></html>`,
+      });
+    });
+
+    const driver = new BrowserDriver(join(dir, "unused"), true);
+    Object.assign(driver, { context });
+
+    const show: Showtime = {
+      id: "show-slow-wr",
+      movie: { id: "m-doomsday", title: "Avengers: Doomsday" },
+      cinema: { id: "star-cineplex", name: "Star Cineplex (Bashundhara City)", location: "Dhaka" },
+      hall: { id: "h5", name: "Hall 5 (VIP)", screenType: "2d", capacity: 113 },
+      date: "2099-12-18",
+      time: "19:30",
+      screenType: "2d",
+      price: 900,
+      currency: "BDT",
+      availableSeats: 4,
+      totalSeats: 113,
+      bookingUrl: "https://starcineplex.com/shows/show-slow-wr/seats",
+    };
+    const taskInput = validateTask({
+      movieName: "Avengers: Doomsday",
+      targetDate: "2099-12-18",
+      requiredSeats: 2,
+      mode: "monitor",
+      source: "live",
+      allowedRows: ["E"],
+      targetSeats: ["E5", "E6"],
+      exactSeatsOnly: true,
+      openPaymentGateway: true,
+    });
+    const signal = new AbortController().signal;
+
+    // 1. Initial watch load waits up to 3s via in-page MutationObserver -> catches 600ms TenantWaitingRoom on load #1!
+    const tick1 = await driver.refreshPage("task-slow-wr", show.bookingUrl, taskInput, signal);
+    expect(tick1.inQueue).toBe(true);
+    expect(tick1.queueStatus).toContain("#9");
+    expect(seatPageLoads).toBe(1);
+
+    // 2. Subsequent refreshPage while still in queue MUST NOT reload (still load #1!)
+    const tick2 = await driver.refreshPage("task-slow-wr", show.bookingUrl, taskInput, signal);
+    expect(tick2.inQueue).toBe(true);
+    expect(tick2.reloaded).toBe(false);
+    expect(seatPageLoads).toBe(1);
+
+    // 3. reserve() reuses the queued watch tab (0 reloads!), sits in waitThroughQueue's in-page
+    //    MutationObserver, wakes immediately on admission (0 hydration sleep), locks E5+E6, and forwards to SSLCommerz!
+    const queueUpdates: QueueStateUpdate[] = [];
+    const handoff = await driver.reserve("task-slow-wr", show, taskInput, signal, {
+      onQueueState: (u) => queueUpdates.push(u),
+    });
+    expect(handoff.status).toBe("awaiting_payment");
+    expect(handoff.selectedSeats.sort()).toEqual(["E5", "E6"]);
+    expect(handoff.url).toContain("https://securepay.sslcommerz.com/");
+    expect(seatPageLoads).toBe(1);
+    expect(measuredAdmitToClickMs).toBeDefined();
+    expect(measuredAdmitToClickMs!).toBeLessThan(250);
+    console.info(
+      `[perf] queue-admission -> first-seat-click latency: ${measuredAdmitToClickMs}ms`,
+    );
+    expect(queueUpdates.some((u) => u.inQueue)).toBe(true);
+    expect(queueUpdates.at(-1)?.inQueue).toBe(false);
+  }, 20_000);
+
+  it("treats sessionStorage queueSessionToken as an active queue (0 reloads) until seats mount", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cinebot-session-storage-queue-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const context = await chromium.launchPersistentContext(
+      join(dir, "profile"),
+      { headless: true },
+    );
+    cleanups.push(() => context.close());
+
+    let loads = 0;
+    await context.route("https://starcineplex.com/**", (route) => {
+      loads++;
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html><body>
+          <div id="root"><p>Connecting...</p></div>
+          <script>
+            window.sessionStorage.setItem("queueSessionToken", "tok-1");
+          </script>
+        </body></html>`,
+      });
+    });
+
+    const driver = new BrowserDriver(join(dir, "unused"), true);
+    Object.assign(driver, { context });
+    const taskInput = validateTask({
+      movieName: "Avengers: Doomsday",
+      targetDate: "2099-12-18",
+      requiredSeats: 2,
+      mode: "monitor",
+      source: "live",
+      allowedRows: ["E"],
+      targetSeats: ["E5", "E6"],
+    });
+    const signal = new AbortController().signal;
+    const url = "https://starcineplex.com/shows/show-storage/seats";
+
+    // Tick 1 opens page -> sessionStorage queueSessionToken detected -> inQueue: true
+    const t1 = await driver.refreshPage("task-storage", url, taskInput, signal);
+    expect(t1.inQueue).toBe(true);
+    expect(loads).toBe(1);
+
+    // Tick 2 MUST NOT reload while queueSessionToken is present and seats haven't mounted
+    const t2 = await driver.refreshPage("task-storage", url, taskInput, signal);
+    expect(t2.inQueue).toBe(true);
+    expect(t2.reloaded).toBe(false);
+    expect(loads).toBe(1);
+
+    // Once seats mount on the page, detectWaitingRoom returns inQueue: false even with admission token still in sessionStorage
+    const page = context.pages().find((p) => p.url().includes("show-storage"))!;
+    await page.evaluate(() => {
+      window.sessionStorage.setItem("waitingRoomAdmissionToken", "admit-1");
+      document.getElementById("root")!.innerHTML =
+        '<button type="button" role="gridcell" data-seat-id="E5" data-seat-state="available">E5</button>' +
+        '<button type="button" role="gridcell" data-seat-id="E6" data-seat-state="available">E6</button>';
+    });
+    const detected = await detectWaitingRoom(page, true);
+    expect(detected.inQueue).toBe(false);
+    expect(detected.isCaptcha).toBe(false);
+
+    const t3 = await driver.refreshPage("task-storage", url, taskInput, signal);
+    expect(t3.inQueue).toBe(false);
+    expect(t3.reloaded).toBe(false);
+    expect(t3.dropDetected).toBe(true);
+    expect(loads).toBe(1);
   }, 20_000);
 });

@@ -38,7 +38,7 @@ export async function handleCinemaLogin(
   );
   const challenge = page
     .locator(
-      'input[autocomplete="one-time-code"], input[name*="otp" i], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], [data-sitekey], [aria-label*="Quick check that you are a person" i]',
+      'input[autocomplete="one-time-code"], input[name*="otp" i], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], [data-sitekey], [data-testid="waiting-room-turnstile"], [aria-label*="Quick check that you are a person" i]',
     )
     .filter({ visible: true });
   const turnstileInput = page.locator('input[name="cf-turnstile-response"]');

@@ -6182,6 +6182,128 @@ h1 {
   background: var(--purple-tint);
 }
 
+.real-seat-cell.cat-lounger,
+.real-seat-cell.cat-regular-lounger {
+  background: #ccfbf1;
+  border-color: #0d9488;
+  color: #115e59;
+}
+
+.cat-dot.cat-regular-lounger,
+.cat-swatch.cat-regular-lounger {
+  background: #ccfbf1;
+  border-color: #0d9488;
+}
+
+/* Zero-Refresh Queue Status & Showtime/Hall Badges */
+.status-in-queue,
+.sniper-state-pill.state-in_queue {
+  background: #eff6ff;
+  border: 1px solid #93c5fd;
+  color: #1d4ed8;
+}
+
+.heartbeat-dot.state-in_queue {
+  background: #2563eb;
+}
+
+.sniper-queue-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-top: 12px;
+  border-radius: var(--radius);
+  background: #eff6ff;
+  border: 1px solid #93c5fd;
+  color: #1e3a8a;
+}
+
+.sniper-queue-banner strong {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 2px;
+}
+
+.sniper-queue-banner p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #1e40af;
+}
+
+.task-row-queue-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  background: #eff6ff;
+  border-top: 1px solid #bfdbfe;
+  color: #1e40af;
+  font-size: 12px;
+}
+
+.task-show-meta {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.showtime-hall-row input[type="time"],
+.field input[type="time"] {
+  margin-top: 6px;
+}
+
+/* Streamlined Mission Creator Price Summary */
+.mission-price-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  margin-bottom: 16px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.mission-price-tiers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.price-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.price-pill strong {
+  color: var(--purple);
+  font-weight: 700;
+}
+
+.mission-price-total {
+  color: var(--ink-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.mission-price-total strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *:before,

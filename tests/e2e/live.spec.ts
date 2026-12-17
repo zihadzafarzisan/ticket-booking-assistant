@@ -54,18 +54,28 @@ test("an existing conflicting mission can be adjusted and retried in place", asy
     await dialog
       .getByRole("button", { name: "Bashundhara City", exact: true })
       .click();
-    await dialog.getByLabel("Demo mode", { exact: true }).check();
     await dialog
-      .getByRole("button", { name: "Save & find seats", exact: true })
+      .getByRole("button", { name: "Save mission", exact: true })
       .click();
-    await expect(
-      page.getByRole("button", { name: "Inspect block" }).first(),
-    ).toBeVisible();
-    const state = await (await request.get("/api/state")).json();
-    expect(state.tasks).toHaveLength(1);
-    expect(state.tasks[0].id).toBe(task.id);
-    expect(state.tasks[0].input.targetShowId).toBeUndefined();
-    expect(state.tasks[0].input.source).toBe("demo");
+    await expect
+      .poll(async () => {
+        const state = await (await request.get("/api/state")).json();
+        const updated = state.tasks.find(
+          (item: { id: string }) => item.id === task.id,
+        );
+        return {
+          count: state.tasks.length,
+          targetShowId: updated?.input?.targetShowId,
+          hasBashundhara: updated?.input?.locationIds?.includes("bashundhara"),
+          source: updated?.input?.source,
+        };
+      })
+      .toEqual({
+        count: 1,
+        targetShowId: undefined,
+        hasBashundhara: true,
+        source: "live",
+      });
     await page.screenshot({
       path: "test-results/adjusted-mission.png",
       fullPage: true,
@@ -107,9 +117,12 @@ test("editing branch or time unpins the old show before submitting", async ({
       await dialog
         .getByRole("button", { name: "Sony Square", exact: true })
         .click();
-    else await dialog.getByRole("button", { name: /^Evening/ }).click();
+    else {
+      await dialog.getByTestId("showtime-select").selectOption("__custom__");
+      await dialog.getByTestId("custom-showtime-input").fill("20:00");
+    }
     await dialog
-      .getByRole("button", { name: "Find my seats", exact: true })
+      .getByRole("button", { name: "Create mission", exact: true })
       .click();
     await expect(
       dialog.getByText("Edited search intercepted; no booking made.", {
@@ -192,9 +205,7 @@ test("browse live movies, ticket sales and halls, then pin a mission to a publis
     .click();
   await page.getByLabel("Online sales open only", { exact: true }).check();
   await page.getByRole("button", { name: "Find seats", exact: true }).click();
-  await expect(
-    page.getByText("Pinned to your selected show.", { exact: false }),
-  ).toBeVisible();
+  await expect(page.locator(".pinned-show")).toContainText("Pinned show");
   await expect(page.getByLabel("Movie name", { exact: true })).toHaveValue(
     "Running Film",
   );
@@ -207,7 +218,7 @@ test("browse live movies, ticket sales and halls, then pin a mission to a publis
     });
   });
   await page
-    .getByRole("button", { name: "Find my seats", exact: true })
+    .getByRole("button", { name: "Create mission", exact: true })
     .click();
   await expect(
     page.getByText("Fixture intercepted task; no booking made.", {

@@ -1,5 +1,9 @@
 import type { LiveBranch, LiveMovie, LiveShow } from "./live-types";
-import type { TaskInput } from "./contracts";
+import {
+  matchesPreferredHall,
+  matchesPreferredShowtime,
+  type TaskInput,
+} from "./contracts";
 import { getTimeSlot } from "../../packages/core/src";
 
 export function movieCatalogState(
@@ -133,21 +137,15 @@ export function explainMovieAvailability(
     (show) =>
       (!input.preferredTimes.length ||
         input.preferredTimes.includes(getTimeSlot(show.time))) &&
-      (!input.preferredShowtime ||
-        show.time.slice(0, 5) === input.preferredShowtime),
+      matchesPreferredShowtime(show.time, input.preferredShowtime),
   );
   if (!times.length)
     return {
       title: "Showtime preferences exclude every show",
       message: `Published showtimes at your locations are ${[...new Set(locations.map((show) => show.time))].sort().join(", ")}. Clear or change the preferred showtimes to search them.`,
     };
-  const preferredHall = input.preferredHall?.trim().toLowerCase();
-  const halls = preferredHall
-    ? times.filter(
-        (show) =>
-          show.hall.id.toLowerCase() === preferredHall ||
-          show.hall.name.toLowerCase().includes(preferredHall),
-      )
+  const halls = input.preferredHall
+    ? times.filter((show) => matchesPreferredHall(show.hall, input.preferredHall))
     : times;
   if (!halls.length)
     return {

@@ -46,6 +46,8 @@ export class BotRunner {
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private listeners = new Set<() => void>();
   private lastPageWarnings = new Map<string, string>();
+  private lastQueueMessages = new Map<string, string>();
+  private queueTargets = new Map<string, { url: string; show?: Showtime }>();
   private domGatedShows = new Map<string, Set<string>>();
   private unsubscribeBrowser?: () => void;
   private startedAt = new Date().toISOString();
@@ -74,6 +76,7 @@ export class BotRunner {
         if (this.pruneInactiveResults(task)) pruned = true;
       }
       if (activeStatuses.includes(task.status)) {
+        task.queueStatus = undefined;
         if (task.status === "selecting") {
           task.status = "awaiting_user";
           task.pageRefreshState = "idle";
@@ -363,6 +366,7 @@ export class BotRunner {
     this.controllers.set(id, controller);
     const tickStartedAt = Date.now();
     const prevWait = task.waitReason?.message;
+    const wasInQueue = task.pageRefreshState === "in_queue";
     const isRepeatMonitorCheck =
       task.input.mode === "monitor" && task.checks > 0 && !task.results.length;
     task.status = "scanning";
@@ -370,7 +374,9 @@ export class BotRunner {
     task.lastCheckAt = new Date(tickStartedAt).toISOString();
     task.nextCheckAt = undefined;
     task.error = undefined;
-    task.waitReason = undefined;
+    if (!wasInQueue) {
+      task.waitReason = undefined;
+    }
     if (!isRepeatMonitorCheck) {
       this.log(
         task,
@@ -379,6 +385,7 @@ export class BotRunner {
     }
     let shouldPersist = !isRepeatMonitorCheck || task.checks % 30 === 0;
     let domGateHold = false;
+    let inQueueHold = false;
     let retryableReserveMiss = false;
     const hadDropDetectedBefore = Boolean(task.dropDetectedAt);
     try {
@@ -387,11 +394,6 @@ export class BotRunner {
         await this.persist();
         controller.signal.throwIfAborted();
       }
-      let results = await this.discovery.search(
-        task.input,
-        controller.signal,
-      );
-      controller.signal.throwIfAborted();
 
       const refreshPage = this.browser.refreshPage?.bind(this.browser);
       const canRefreshPage =
@@ -399,8 +401,107 @@ export class BotRunner {
         (task.input.source === "live" || task.input.source === "sandbox") &&
         task.input.refreshBrowserPage !== false &&
         Boolean(refreshPage);
+
+      let results: Candidate[] = [];
+      let handledByQueueFastPath = false;
+
+      // ZERO-REFRESH QUEUE FAST PATH: if the mission's watch tab is already sitting in the
+      // Cineplex virtual queue, poll the open tab passively (0 reloads, 0 upstream API load)
+      // until Star Cineplex admits/forwards it directly onto the seat map!
+      if (wasInQueue && canRefreshPage && refreshPage) {
+        const queueTarget =
+          this.queueTargets.get(task.id) ||
+          this.discovery.resolveMonitorTarget?.(task.input);
+        if (queueTarget?.url) {
+          try {
+            const pageResult = await refreshPage(
+              task.id,
+              queueTarget.url,
+              task.input,
+              controller.signal,
+              { queueWaitSliceMs: 1000 },
+            );
+            controller.signal.throwIfAborted();
+            task.lastPageUrl = pageResult.url || queueTarget.url;
+            if (pageResult.inQueue) {
+              handledByQueueFastPath = true;
+              inQueueHold = true;
+              task.pageRefreshState = "in_queue";
+              task.queueStatus =
+                pageResult.queueStatus ||
+                task.queueStatus ||
+                "Holding your place in the Cineplex virtual queue without refreshing.";
+              task.consecutiveErrors = 0;
+              task.lastCheckLatencyMs = Math.max(0, Date.now() - tickStartedAt);
+              task.status = "monitoring";
+              task.waitReason = {
+                title: "In Cineplex virtual queue (no refresh)",
+                message: task.queueStatus,
+              };
+              const queueLog = `[IN QUEUE] ${task.queueStatus}`;
+              if (this.lastQueueMessages.get(task.id) !== queueLog) {
+                this.lastQueueMessages.set(task.id, queueLog);
+                shouldPersist = true;
+                this.log(task, queueLog, "info");
+              }
+            } else {
+              // Exited virtual queue (either admitted to seat map or Turnstile/CAPTCHA appeared).
+              task.queueStatus = undefined;
+              this.lastQueueMessages.delete(task.id);
+              this.queueTargets.delete(task.id);
+              if (pageResult.dropDetected) {
+                handledByQueueFastPath = true;
+                shouldPersist = true;
+                task.dropDetectedAt ||= new Date().toISOString();
+                task.pageRefreshState = "drop_detected";
+                this.lastPageWarnings.delete(task.id);
+                this.log(
+                  task,
+                  "Admitted from Cineplex queue onto the live seat map! Acquiring seats immediately.",
+                  "success",
+                );
+                results = [
+                  this.buildDomDropCandidate(task, queueTarget, pageResult),
+                ];
+              } else if (pageResult.requiresUserAttention && pageResult.warning) {
+                handledByQueueFastPath = true;
+                domGateHold = true;
+                task.pageRefreshState = "error";
+                if (this.lastPageWarnings.get(task.id) !== pageResult.warning) {
+                  this.lastPageWarnings.set(task.id, pageResult.warning);
+                  shouldPersist = true;
+                  this.log(task, pageResult.warning, "warning");
+                }
+              }
+            }
+          } catch (pageError) {
+            if (controller.signal.aborted) return;
+            task.queueStatus = undefined;
+            this.lastQueueMessages.delete(task.id);
+            this.queueTargets.delete(task.id);
+            task.pageRefreshState = "error";
+            const msg = `Queue check hiccup: ${cleanErrorMessage(pageError)}`;
+            if (this.lastPageWarnings.get(task.id) !== msg) {
+              this.lastPageWarnings.set(task.id, msg);
+              shouldPersist = true;
+              this.log(task, msg, "warning");
+            }
+          }
+        } else {
+          task.queueStatus = undefined;
+          this.lastQueueMessages.delete(task.id);
+          this.queueTargets.delete(task.id);
+        }
+      }
+
+      if (!handledByQueueFastPath) {
+        results = await this.discovery.search(task.input, controller.signal);
+        controller.signal.throwIfAborted();
+      }
+
       const primaryShow = results[0]?.showtime;
       const needsDomGate =
+        !handledByQueueFastPath &&
         results.length > 0 &&
         canRefreshPage &&
         (Boolean(task.input.targetSeats?.length) ||
@@ -409,10 +510,15 @@ export class BotRunner {
               this.domGatedShows.get(task.id)?.has(primaryShow.id),
           ));
 
-      // Coordinate live 1s Cineplex page refresh alongside API poll when a show page exists.
+      // Coordinate live Cineplex page monitoring alongside API poll when a show page exists.
       // When monitoring an open show for targetSeats (or after a retryable exact_seats_unavailable /
       // seat_map_not_ready miss), gate reserve() on live DOM confirmation from refreshPage().
-      if (canRefreshPage && refreshPage && (!results.length || needsDomGate)) {
+      if (
+        !handledByQueueFastPath &&
+        canRefreshPage &&
+        refreshPage &&
+        (!results.length || needsDomGate)
+      ) {
         const target =
           needsDomGate && primaryShow?.bookingUrl
             ? { url: primaryShow.bookingUrl, show: primaryShow }
@@ -430,11 +536,31 @@ export class BotRunner {
               controller.signal,
             );
             controller.signal.throwIfAborted();
-            task.pageRefreshCount = (task.pageRefreshCount ?? 0) + 1;
-            task.lastPageRefreshAt = pageResult.refreshedAt;
+            if (pageResult.reloaded !== false) {
+              task.pageRefreshCount = (task.pageRefreshCount ?? 0) + 1;
+              task.lastPageRefreshAt = pageResult.refreshedAt;
+            }
             task.lastPageUrl = pageResult.url || target.url;
-            if (pageResult.dropDetected) {
+            if (pageResult.inQueue) {
+              inQueueHold = true;
+              this.queueTargets.set(task.id, target);
+              task.pageRefreshState = "in_queue";
+              task.queueStatus =
+                pageResult.queueStatus ||
+                "Holding your place in the Cineplex virtual queue without refreshing.";
+              this.lastPageWarnings.delete(task.id);
+              results = [];
+              const queueLog = `[IN QUEUE] ${task.queueStatus}`;
+              if (this.lastQueueMessages.get(task.id) !== queueLog) {
+                this.lastQueueMessages.set(task.id, queueLog);
+                shouldPersist = true;
+                this.log(task, queueLog, "info");
+              }
+            } else if (pageResult.dropDetected) {
               shouldPersist = true;
+              task.queueStatus = undefined;
+              this.lastQueueMessages.delete(task.id);
+              this.queueTargets.delete(task.id);
               task.dropDetectedAt ||= new Date().toISOString();
               task.pageRefreshState = "drop_detected";
               this.lastPageWarnings.delete(task.id);
@@ -450,6 +576,9 @@ export class BotRunner {
                 results = [this.buildDomDropCandidate(task, target, pageResult)];
               }
             } else {
+              task.queueStatus = undefined;
+              this.lastQueueMessages.delete(task.id);
+              this.queueTargets.delete(task.id);
               if (needsDomGate) {
                 if (
                   task.input.strategy === "each_location" &&
@@ -505,73 +634,86 @@ export class BotRunner {
         }
       }
 
-      task.consecutiveErrors = 0;
-      task.lastCheckLatencyMs = Math.max(0, Date.now() - tickStartedAt);
-      task.results = results;
-      if (results.length) {
-        shouldPersist = true;
-        if (task.input.mode === "monitor" && !task.dropDetectedAt) {
-          task.dropDetectedAt = new Date().toISOString();
-          task.pageRefreshState = "drop_detected";
-        }
-        this.log(
-          task,
-          `${results.length} matching seat option${results.length === 1 ? "" : "s"} found.`,
-          "success",
-        );
-        task.status = "awaiting_user";
-        await this.persist();
-        controller.signal.throwIfAborted();
-        if (
-          task.input.autoReserve &&
-          (task.input.source === "live" || task.input.source === "sandbox")
-        ) {
-          retryableReserveMiss = await this.reserveResults(
-            task,
-            undefined,
-            controller.signal,
-            true,
-          );
-          controller.signal.throwIfAborted();
-          if (retryableReserveMiss && !hadDropDetectedBefore) {
-            task.dropDetectedAt = undefined;
-          }
-        } else if (task.input.source === "demo")
-          this.log(
-            task,
-            "Demo results ready. Inspect seats in the dashboard; live browser actions are disabled.",
-          );
+      if (inQueueHold) {
+        task.consecutiveErrors = 0;
+        task.lastCheckLatencyMs = Math.max(0, Date.now() - tickStartedAt);
+        task.results = [];
+        task.status = "monitoring";
+        task.waitReason = {
+          title: "In Cineplex virtual queue (no refresh)",
+          message:
+            task.queueStatus ||
+            "Holding your place in the Cineplex virtual queue without refreshing.",
+        };
       } else {
-        task.waitReason = domGateHold
-          ? {
-              title: task.input.targetSeats?.length
-                ? "Waiting for target seats on live page"
-                : "Waiting for live seat map",
-              message:
-                this.lastPageWarnings.get(task.id) ||
-                (task.input.targetSeats?.length
-                  ? `Watching live Cineplex page for target seats (${task.input.targetSeats.join(", ")}).`
-                  : "Watching live Cineplex page for available seats."),
-            }
-          : await this.discovery.explainEmptyResult?.(
-              task.input,
-              controller.signal,
-            );
-        controller.signal.throwIfAborted();
-        task.status =
-          task.input.mode === "monitor" ? "monitoring" : "awaiting_user";
-        const nextMsg =
-          task.waitReason?.message ||
-          (task.input.mode === "monitor"
-            ? "No matching seats yet. Monitoring continues."
-            : "No seats match these choices. Adjust the date, rows or branches and try again.");
-        if (!isRepeatMonitorCheck || nextMsg !== prevWait) {
+        task.consecutiveErrors = 0;
+        task.lastCheckLatencyMs = Math.max(0, Date.now() - tickStartedAt);
+        task.results = results;
+        if (results.length) {
           shouldPersist = true;
+          if (task.input.mode === "monitor" && !task.dropDetectedAt) {
+            task.dropDetectedAt = new Date().toISOString();
+            task.pageRefreshState = "drop_detected";
+          }
           this.log(
             task,
-            nextMsg,
-            task.input.mode === "monitor" ? "info" : "warning",
+            `${results.length} matching seat option${results.length === 1 ? "" : "s"} found.`,
+            "success",
           );
+          task.status = "awaiting_user";
+          await this.persist();
+          controller.signal.throwIfAborted();
+          if (
+            task.input.autoReserve &&
+            (task.input.source === "live" || task.input.source === "sandbox")
+          ) {
+            retryableReserveMiss = await this.reserveResults(
+              task,
+              undefined,
+              controller.signal,
+              true,
+            );
+            controller.signal.throwIfAborted();
+            if (retryableReserveMiss && !hadDropDetectedBefore) {
+              task.dropDetectedAt = undefined;
+            }
+          } else if (task.input.source === "demo")
+            this.log(
+              task,
+              "Demo results ready. Inspect seats in the dashboard; live browser actions are disabled.",
+            );
+        } else {
+          task.waitReason = domGateHold
+            ? {
+                title: task.input.targetSeats?.length
+                  ? "Waiting for target seats on live page"
+                  : "Waiting for live seat map",
+                message:
+                  this.lastPageWarnings.get(task.id) ||
+                  (task.input.targetSeats?.length
+                    ? `Watching live Cineplex page for target seats (${task.input.targetSeats.join(", ")}).`
+                    : "Watching live Cineplex page for available seats."),
+              }
+            : await this.discovery.explainEmptyResult?.(
+                task.input,
+                controller.signal,
+              );
+          controller.signal.throwIfAborted();
+          task.status =
+            task.input.mode === "monitor" ? "monitoring" : "awaiting_user";
+          const nextMsg =
+            task.waitReason?.message ||
+            (task.input.mode === "monitor"
+              ? "No matching seats yet. Monitoring continues."
+              : "No seats match these choices. Adjust the date, rows or branches and try again.");
+          if (!isRepeatMonitorCheck || nextMsg !== prevWait) {
+            shouldPersist = true;
+            this.log(
+              task,
+              nextMsg,
+              task.input.mode === "monitor" ? "info" : "warning",
+            );
+          }
         }
       }
     } catch (error) {
@@ -588,11 +730,13 @@ export class BotRunner {
         if (task.status === "monitoring")
           this.schedule(
             task,
-            this.nextMonitorDelay(
-              task,
-              Date.now() - tickStartedAt,
-              domGateHold || retryableReserveMiss,
-            ),
+            inQueueHold
+              ? 50
+              : this.nextMonitorDelay(
+                  task,
+                  Date.now() - tickStartedAt,
+                  domGateHold || retryableReserveMiss,
+                ),
             false,
           );
         if (shouldPersist) {
@@ -726,8 +870,50 @@ export class BotRunner {
           result.showtime,
           task.input,
           signal,
+          {
+            onQueueState: (queueState) => {
+              if (signal.aborted) return;
+              if (queueState.inQueue) {
+                task.pageRefreshState = "in_queue";
+                task.queueStatus =
+                  queueState.queueStatus ||
+                  "Holding your place in the Cineplex virtual queue without refreshing.";
+                task.lastPageUrl = queueState.url || task.lastPageUrl;
+                task.waitReason = {
+                  title: "In Cineplex virtual queue (no refresh)",
+                  message: task.queueStatus,
+                };
+                const queueLog = `[IN QUEUE] ${task.queueStatus}`;
+                if (this.lastQueueMessages.get(task.id) !== queueLog) {
+                  this.lastQueueMessages.set(task.id, queueLog);
+                  this.log(task, queueLog, "info");
+                  void this.persist().catch(() => {
+                    this.emit();
+                  });
+                } else {
+                  this.emit();
+                }
+              } else {
+                const wasQueued = task.pageRefreshState === "in_queue";
+                task.pageRefreshState = "selecting";
+                task.queueStatus = undefined;
+                task.waitReason = undefined;
+                this.lastQueueMessages.delete(task.id);
+                if (wasQueued) {
+                  this.log(
+                    task,
+                    "Admitted from Cineplex virtual queue — locking selected seats immediately!",
+                    "success",
+                  );
+                }
+                this.emit();
+              }
+            },
+          },
         );
         signal.throwIfAborted();
+        task.queueStatus = undefined;
+        this.lastQueueMessages.delete(task.id);
         const handoff = this.verifyHandoff(task, rawHandoff);
         result.handoff = handoff;
         attemptedTargets.push(result);
@@ -848,16 +1034,20 @@ export class BotRunner {
         ((task.pageRefreshCount ?? 0) > 0 ||
           task.pageRefreshState === "warming" ||
           task.pageRefreshState === "refreshing" ||
+          task.pageRefreshState === "in_queue" ||
           task.pageRefreshState === "drop_detected" ||
           Boolean(task.lastPageUrl)));
     this.controllers.get(id)?.abort();
     clearTimeout(this.timers.get(id));
     this.timers.delete(id);
     this.lastPageWarnings.delete(id);
+    this.lastQueueMessages.delete(id);
+    this.queueTargets.delete(id);
     this.domGatedShows.delete(id);
     task.status = "stopped";
     task.nextCheckAt = undefined;
     task.pageRefreshState = "idle";
+    task.queueStatus = undefined;
     this.pruneInactiveResults(task);
     this.log(
       task,
@@ -880,7 +1070,10 @@ export class BotRunner {
     task.consecutiveErrors = 0;
     task.dropDetectedAt = undefined;
     task.pageRefreshState = "idle";
+    task.queueStatus = undefined;
     this.lastPageWarnings.delete(id);
+    this.lastQueueMessages.delete(id);
+    this.queueTargets.delete(id);
     this.domGatedShows.delete(id);
     this.log(task, "Task resumed.");
     await this.persist();
@@ -908,7 +1101,10 @@ export class BotRunner {
     task.lastPageRefreshAt = undefined;
     task.lastPageUrl = undefined;
     task.pageRefreshState = "idle";
+    task.queueStatus = undefined;
     this.lastPageWarnings.delete(id);
+    this.lastQueueMessages.delete(id);
+    this.queueTargets.delete(id);
     this.domGatedShows.delete(id);
     await this.browser.cancel(id).catch(() => {});
     this.log(task, "Search preferences updated. Checking again.");
@@ -935,6 +1131,8 @@ export class BotRunner {
       throw new Error("Stop the task before removing it.");
     this.tasks.delete(id);
     this.lastPageWarnings.delete(id);
+    this.lastQueueMessages.delete(id);
+    this.queueTargets.delete(id);
     this.domGatedShows.delete(id);
     await this.browser.cancel(id).catch(() => {});
     await this.persist();

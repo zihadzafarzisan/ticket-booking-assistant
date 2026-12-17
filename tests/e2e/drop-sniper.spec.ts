@@ -140,9 +140,12 @@ test("target upcoming not_open show from LiveCineplex, TaskForm, and MovieBookin
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
   await expect(dialog.locator(".pinned-show")).toContainText("Sony Square");
-  await expect(dialog.getByTestId("refresh-browser-page-toggle")).toBeChecked();
+  await expect(
+    dialog.getByTestId("refresh-browser-page-toggle"),
+  ).toHaveCount(0);
+  await expect(dialog.getByTestId("exact-seats-only-toggle")).toHaveCount(0);
 
-  // Select exact seats E5 and E6 via the interactive seat map grid
+  // Select exact seats E5 and E6 via the interactive live Cineplex seat map
   await dialog.getByTestId("seat-picker-cell-E5").click();
   await dialog.getByTestId("seat-picker-cell-E6").click();
   await expect(dialog.getByTestId("seat-picker-cell-E5")).toHaveAttribute(
@@ -154,7 +157,6 @@ test("target upcoming not_open show from LiveCineplex, TaskForm, and MovieBookin
     "true",
   );
   await expect(dialog.getByTestId("target-seats-input")).toHaveValue("E5, E6");
-  await dialog.getByTestId("exact-seats-only-toggle").check();
 
   await page.screenshot({
     path: screenshotPath("task-form-exact-seat-picker.png"),
@@ -170,9 +172,7 @@ test("target upcoming not_open show from LiveCineplex, TaskForm, and MovieBookin
     });
   });
 
-  await dialog
-    .getByRole("button", { name: "Start monitoring", exact: true })
-    .click();
+  await dialog.getByTestId("task-submit-btn").click();
   await expect(dialog.getByRole("alert")).toContainText(
     "Intercepted exact-seat target check.",
   );
@@ -185,7 +185,7 @@ test("target upcoming not_open show from LiveCineplex, TaskForm, and MovieBookin
     intervalSeconds: 2,
     requiredSeats: 2,
     targetSeats: ["E5", "E6"],
-    exactSeatsOnly: true,
+    allowRowFallback: true,
     refreshBrowserPage: true,
   });
   await dialog.getByRole("button", { name: "Close new task" }).click();
@@ -241,29 +241,16 @@ test("target upcoming not_open show from LiveCineplex, TaskForm, and MovieBookin
   await bookingDialog.getByLabel("Booking date", { exact: true }).fill(
     showLater.date,
   );
-  await expect(
-    bookingDialog.getByTestId("schedule-opening-btn"),
-  ).toBeVisible();
-  await bookingDialog.getByTestId("schedule-opening-btn").click();
-  await expect(
-    bookingDialog.getByLabel("Monitor start time", { exact: true }),
-  ).not.toHaveValue("");
-
   await bookingDialog.getByTestId("target-seats-input").fill("e5, e6");
   await bookingDialog.getByTestId("target-seats-input").blur();
   await expect(bookingDialog.getByTestId("target-seats-input")).toHaveValue(
     "E5, E6",
   );
-  await expect(
-    bookingDialog.getByRole("button", {
-      name: /Get seats & open payment|Watch selected date/,
-    }),
-  ).toBeDisabled();
-  const armStaleBtn = bookingDialog.getByTestId("arm-stale-monitor-btn");
-  await expect(armStaleBtn).toBeEnabled();
+  const createBtn = bookingDialog.getByTestId("booking-submit-btn");
+  await expect(createBtn).toBeEnabled();
 
   submitted = undefined;
-  await armStaleBtn.click();
+  await createBtn.click();
   await expect(bookingDialog.getByRole("alert")).toContainText(
     "Intercepted exact-seat target check.",
   );
@@ -319,22 +306,12 @@ test("1s refresh heartbeat survives transient 503 blips, detects drop, acquires 
     const dialog = page.getByRole("dialog");
     await dialog.getByTestId("seat-picker-cell-E5").click();
     await dialog.getByTestId("seat-picker-cell-E6").click();
-    await dialog.getByTestId("exact-seats-only-toggle").check();
-    await expect(
-      dialog.getByTestId("refresh-browser-page-toggle"),
-    ).toBeChecked();
-
-    await dialog
-      .getByRole("button", { name: "Start monitoring", exact: true })
-      .click();
+    await dialog.getByTestId("task-submit-btn").click();
 
     // Verify Sniper Monitor Panel ticks reliably every 1s & survives transient 503 on both API and page
     await expect(page.getByTestId("sniper-monitor-panel")).toBeVisible();
     await expect(page.getByTestId("sniper-target-seats")).toContainText("E5");
     await expect(page.getByTestId("sniper-target-seats")).toContainText("E6");
-    await expect(page.getByTestId("sniper-target-seats")).toContainText(
-      "Exact seats only",
-    );
 
     await expect
       .poll(
@@ -1392,7 +1369,7 @@ test("[W1] SVG seat elements with hyphenated seat-booked and seat-selected class
   }
 });
 
-test("[W4/W7] UI disables exactSeatsOnly with 0 seats, wires hall tier & showtime without clutter, and renders 16-column seat picker cleanly on desktop & mobile", async ({
+test("[W4/W7] Streamlined Mission Creator shows only the 6 core fields with live Cineplex seat map & prices, hides all clutter, and fits 390px mobile", async ({
   page,
 }) => {
   await page.goto("/");
@@ -1400,57 +1377,57 @@ test("[W4/W7] UI disables exactSeatsOnly with 0 seats, wires hall tier & showtim
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
 
-  // Streamlined UI: removed cluttered inputs are absent; Hall Tier + Showtime + E->F->G fallback are primary
-  await expect(dialog.getByTestId("preferred-hall-input")).toHaveCount(0);
-  await expect(dialog.getByTestId("preferred-showtime-input")).toHaveCount(0);
-  await expect(dialog.getByTestId("hall-tier-select")).toBeVisible();
-  await expect(dialog).toContainText(/F → G/);
-
-  // Star Cineplex 10-seat per-booking warning appears for > 10 seats in live mode
-  await expect(dialog.getByTestId("seat-limit-warning")).toHaveCount(0);
-  await dialog.getByLabel("Number of seats", { exact: true }).fill("14");
-  await expect(dialog.getByTestId("seat-limit-warning")).toBeVisible();
-  await expect(dialog.getByTestId("seat-limit-warning")).toContainText(
-    "10 seats per online booking",
-  );
-  await dialog.getByLabel("Number of seats", { exact: true }).fill("2");
-  await expect(dialog.getByTestId("seat-limit-warning")).toHaveCount(0);
-
-  // W4: Exact seats only is disabled when 0 target seats are selected
-  const exactToggle = dialog.getByTestId("exact-seats-only-toggle");
-  await expect(exactToggle).toBeDisabled();
-  await expect(exactToggle).not.toBeChecked();
+  // 1. All 6 core elements are visible immediately (including live Cineplex seat map & prices!)
+  await expect(dialog.getByLabel("Movie name")).toBeVisible();
   await expect(
-    dialog.getByText(
-      "Select at least 1 exact seat above to enable strict exact-only mode.",
-    ),
+    dialog.getByRole("button", { name: "Bashundhara City", exact: true }),
   ).toBeVisible();
+  await expect(dialog.getByTestId("showtime-select")).toBeVisible();
+  await expect(dialog.getByTestId("hall-select")).toBeVisible();
+  await expect(dialog.getByLabel("Preferred row numbers")).toBeVisible();
+  await expect(dialog.getByTestId("real-seat-map")).toBeVisible();
+  await expect(dialog.getByTestId("mission-price-summary")).toContainText("৳");
 
-  // W7: Column 16 renders and is interactive
-  const cellE15 = dialog.getByTestId("seat-picker-cell-E15");
-  const cellE16 = dialog.getByTestId("seat-picker-cell-E16");
-  await expect(cellE16).toBeVisible();
-  await cellE15.click();
-  await cellE16.click();
-  await expect(dialog.getByTestId("target-seats-input")).toHaveValue("E15, E16");
+  // 2. All removed clutter controls are absent
+  await expect(dialog.getByLabel("Demo mode", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: /Instant search/ })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: /Monitor a drop/ })).toHaveCount(0);
+  await expect(dialog.getByTestId("hall-tier-select")).toHaveCount(0);
+  await expect(dialog.getByTestId("exact-seats-only-toggle")).toHaveCount(0);
+  await expect(dialog.getByTestId("refresh-browser-page-toggle")).toHaveCount(0);
+  await expect(dialog.getByTestId("seat-limit-warning")).toHaveCount(0);
+  await expect(dialog.getByLabel("Number of seats", { exact: true })).toHaveCount(0);
+  await expect(dialog.getByText("Keep seats together")).toHaveCount(0);
+  await expect(dialog.getByText("Check every")).toHaveCount(0);
+  await expect(dialog.getByText("Start at")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: /Morning/ })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: /Evening/ })).toHaveCount(0);
 
-  // Once seats are selected, exact-seats-only becomes enabled; clearing disables & unchecks it
-  await expect(exactToggle).toBeEnabled();
-  await exactToggle.check();
-  await expect(exactToggle).toBeChecked();
+  // 3. Selecting VIP Hall loads real R->L map-two with ৳900 prices, seats & Clear seats work cleanly
+  const hallSelect = dialog.getByTestId("hall-select");
+  const vipVal = await hallSelect.locator("option").evaluateAll((opts) => {
+    const match = opts.find((opt) => (opt.textContent || "").includes("VIP Hall"));
+    return match ? (match as HTMLOptionElement).value : "";
+  });
+  expect(vipVal).toBeTruthy();
+  await hallSelect.selectOption(vipVal);
+  await expect(dialog.getByTestId("real-seat-map")).toHaveAttribute(
+    "data-seat-map-id",
+    "map-two",
+  );
+
+  await dialog.getByTestId("seat-picker-cell-E5").click();
+  await dialog.getByTestId("seat-picker-cell-E6").click();
+  await expect(dialog.getByTestId("target-seats-input")).toHaveValue("E5, E6");
+  await expect(dialog.getByTestId("mission-price-summary")).toContainText("৳1,800");
   await dialog.getByRole("button", { name: "Clear seats", exact: true }).click();
-  await expect(exactToggle).toBeDisabled();
-  await expect(exactToggle).not.toBeChecked();
+  await expect(dialog.getByTestId("target-seats-input")).toHaveValue("");
 
-  // Re-select E15 & E16, enable strict mode, and select Hall Tier + Showtime
-  await cellE15.click();
-  await cellE16.click();
-  await exactToggle.check();
+  await dialog.getByTestId("seat-picker-cell-E5").click();
+  await dialog.getByTestId("seat-picker-cell-E6").click();
   await dialog.getByLabel("Movie name").fill("Upcoming Film");
-  await dialog.getByRole("button", { name: /Monitor a drop/ }).click();
-  await dialog.getByTestId("hall-tier-select").selectOption("vip");
-  await dialog.getByRole("button", { name: "Any time", exact: true }).click();
-  await dialog.getByRole("button", { name: /Evening/ }).click();
+  await dialog.getByTestId("showtime-select").selectOption("__custom__");
+  await dialog.getByTestId("custom-showtime-input").fill("19:30");
 
   await page.screenshot({
     path: screenshotPath("simplified-booking-ui.png"),
@@ -1466,22 +1443,24 @@ test("[W4/W7] UI disables exactSeatsOnly with 0 seats, wires hall tier & showtim
     });
   });
 
-  await dialog
-    .getByRole("button", { name: "Start monitoring", exact: true })
-    .click();
+  await dialog.getByTestId("task-submit-btn").click();
   await expect(dialog.getByRole("alert")).toContainText(
     "Intercepted W4/W7 payload verification.",
   );
   expect(submitted).toMatchObject({
     movieName: "Upcoming Film",
     requiredSeats: 2,
-    targetSeats: ["E15", "E16"],
-    exactSeatsOnly: true,
-    preferredCategory: "vip",
-    preferredTimes: ["evening"],
-    rowPreference: "center",
-    strategy: "best",
+    targetSeats: ["E5", "E6"],
+    exactSeatsOnly: false,
+    allowRowFallback: true,
+    keepTogether: true,
+    autoReserve: true,
+    openPaymentGateway: true,
+    preferredHall: "VIP Hall",
+    preferredShowtime: "19:30",
+    source: "live",
     mode: "monitor",
+    intervalSeconds: 2,
     refreshBrowserPage: true,
   });
 
@@ -1502,9 +1481,9 @@ test("[W4/W7] UI disables exactSeatsOnly with 0 seats, wires hall tier & showtim
     "Exact seats only requires at least one target seat",
   );
 
-  // Mobile 390px overflow check with 16-column seat picker open
+  // Mobile 390px overflow check with live seat map open
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(dialog.getByTestId("seat-picker-cell-E16")).toBeAttached();
+  await expect(dialog.getByTestId("real-seat-map")).toBeVisible();
   const noOverflow = await page.evaluate(
     () => document.documentElement.scrollWidth <= window.innerWidth,
   );

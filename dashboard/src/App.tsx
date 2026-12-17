@@ -65,6 +65,7 @@ const pageRefreshLabels: Record<PageRefreshState, string> = {
   idle: "Idle",
   warming: "Warming cinema tab",
   refreshing: "Refreshing live",
+  in_queue: "In Cineplex Queue (no refresh)",
   drop_detected: "Ticket drop detected",
   selecting: "Locking exact seats",
   handoff: "Handed off to checkout",
@@ -287,6 +288,11 @@ function TaskRow({
 }) {
   const handoffCandidate = findPrimaryHandoff(task);
   const handoffHost = formatHandoffHost(handoffCandidate?.handoff?.url);
+  const showtimeText =
+    task.input.preferredShowtime || task.results[0]?.showtime.time;
+  const hallText =
+    task.input.preferredHall || task.results[0]?.showtime.hall.name;
+  const inQueue = task.pageRefreshState === "in_queue";
   const showFocusBtn =
     Boolean(handoffCandidate) &&
     !handoffCandidate?.simulated &&
@@ -302,8 +308,27 @@ function TaskRow({
           <strong>{task.input.movieName}</strong>
           <span>
             {task.input.mode === "monitor" ? "Drop monitor" : "Instant search"}{" "}
-            <b>·</b> {formatDate(task.input.targetDate)} <b>·</b>{" "}
-            {task.input.requiredSeats} seats{" "}
+            <b>·</b> {formatDate(task.input.targetDate)}
+            {(showtimeText || hallText) && (
+              <span
+                className="task-show-meta"
+                data-testid={`task-showtime-hall-${task.id}`}
+              >
+                {showtimeText ? (
+                  <>
+                    {" "}
+                    <b>·</b> {showtimeText}
+                  </>
+                ) : null}
+                {hallText ? (
+                  <>
+                    {" "}
+                    <b>·</b> {hallText}
+                  </>
+                ) : null}
+              </span>
+            )}{" "}
+            <b>·</b> {task.input.requiredSeats} seats{" "}
             {handoffCandidate?.handoff?.selectedSeats?.length ? (
               <>
                 <b>·</b> {handoffCandidate.handoff.selectedSeats.join(", ")}{" "}
@@ -322,12 +347,35 @@ function TaskRow({
             {task.input.source === "sandbox" && <em>SANDBOX</em>}
           </span>
         </div>
-        <Status status={task.status} />
+        {inQueue ? (
+          <span
+            className="status status-in-queue"
+            data-testid={`task-queue-badge-${task.id}`}
+            title={task.queueStatus || "Holding your place in the queue without refreshing"}
+          >
+            <i className="pulse" />
+            In Cineplex Queue
+          </span>
+        ) : (
+          <Status status={task.status} />
+        )}
         <span className="row-checks">
           {task.checks} check{task.checks === 1 ? "" : "s"}
         </span>
         <Icon name="chevron" size={17} />
       </button>
+      {inQueue && (
+        <div
+          className="task-row-queue-bar"
+          data-testid={`task-queue-bar-${task.id}`}
+        >
+          <Icon name="clock" size={13} />
+          <span>
+            <strong>In Cineplex Queue (no refresh)</strong>
+            {task.queueStatus ? ` · ${task.queueStatus}` : " · Holding queue slot; will lock seats instantly upon admission."}
+          </span>
+        </div>
+      )}
       {showFocusBtn && handoffCandidate && (
         <div className="task-row-handoff-bar">
           <span className="task-row-handoff-meta">
@@ -1466,16 +1514,24 @@ export default function App() {
                     </strong>
                   </div>
                 )}
-                {selected.input.preferredHall && (
+                {(selected.input.preferredHall ||
+                  selected.results[0]?.showtime.hall.name) && (
                   <div data-testid="mission-spec-hall">
-                    <span>PREFERRED HALL</span>
-                    <strong>{selected.input.preferredHall}</strong>
+                    <span>HALL</span>
+                    <strong>
+                      {selected.input.preferredHall ||
+                        selected.results[0]?.showtime.hall.name}
+                    </strong>
                   </div>
                 )}
-                {selected.input.preferredShowtime && (
+                {(selected.input.preferredShowtime ||
+                  selected.results[0]?.showtime.time) && (
                   <div data-testid="mission-spec-showtime">
-                    <span>EXACT SHOWTIME</span>
-                    <strong>{selected.input.preferredShowtime}</strong>
+                    <span>SHOWTIME</span>
+                    <strong>
+                      {selected.input.preferredShowtime ||
+                        selected.results[0]?.showtime.time}
+                    </strong>
                   </div>
                 )}
                 <div>
@@ -1536,9 +1592,11 @@ export default function App() {
                               : "Seat Acquisition Telemetry"}
                           </strong>
                           <span>
-                            {selected.input.refreshBrowserPage
-                              ? "Live Cineplex tab + API refresh"
-                              : "Live API polling"}
+                            {refreshState === "in_queue"
+                              ? "Zero-refresh queue hold active (tab untouched)"
+                              : selected.input.refreshBrowserPage
+                                ? "Live Cineplex tab + API refresh"
+                                : "Live API polling"}
                             {" · "}
                             Every {selected.input.intervalSeconds}s
                             {selected.dropDetectedAt && (
@@ -1569,6 +1627,23 @@ export default function App() {
                         </span>
                       </div>
                     </div>
+
+                    {refreshState === "in_queue" && (
+                      <div
+                        className="sniper-queue-banner"
+                        data-testid="sniper-queue-banner"
+                        role="status"
+                      >
+                        <Icon name="clock" size={16} />
+                        <div>
+                          <strong>In Cineplex Queue (no refresh)</strong>
+                          <p>
+                            {selected.queueStatus ||
+                              "Holding your queue slot without refreshing the browser tab. Selected seats will be locked the instant Star Cineplex forwards to the seat map."}
+                          </p>
+                        </div>
+                      </div>
+                    )}
 
                     <div className="sniper-metrics">
                       <div className="sniper-metric">

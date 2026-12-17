@@ -321,4 +321,59 @@ describe("TerminalMonitor and 2s default interval", () => {
       await runner.shutdown();
     }
   });
+
+  it("prints Showtime, Hall, and deduplicated [IN QUEUE] status updates in TerminalMonitor", () => {
+    const lines: string[] = [];
+    const monitor = new TerminalMonitor({
+      write: (line) => lines.push(line),
+      color: false,
+      bell: false,
+      now: () => new Date("2099-12-18T10:00:00.000Z"),
+    });
+
+    monitor.handleSnapshot(makeSnapshot([]));
+
+    const task = makeTask({
+      input: {
+        ...makeTask().input,
+        movieName: "Avengers: Doomsday",
+        preferredShowtime: "19:30",
+        preferredHall: "Hall 5 (VIP)",
+      },
+    });
+    monitor.handleSnapshot(makeSnapshot([task]));
+    expect(
+      lines.some(
+        (l) => l.includes("Showtime: 19:30") && l.includes("Hall: Hall 5 (VIP)"),
+      ),
+    ).toBe(true);
+
+    // Entering queue prints [IN QUEUE] once; identical snapshot does not duplicate
+    const queued1 = {
+      ...task,
+      status: "monitoring" as const,
+      checks: 1,
+      pageRefreshState: "in_queue" as const,
+      queueStatus: "Queue position: #42 · Up to about 3 minutes",
+    };
+    monitor.handleSnapshot(makeSnapshot([queued1]));
+    monitor.handleSnapshot(makeSnapshot([queued1]));
+    const queueLines1 = lines.filter((l) => l.includes("[IN QUEUE]"));
+    expect(queueLines1).toHaveLength(1);
+    expect(queueLines1[0]).toContain("#42");
+    expect(queueLines1[0]).toContain("(no refresh)");
+
+    // Updated position prints updated [IN QUEUE] line
+    monitor.handleSnapshot(
+      makeSnapshot([
+        {
+          ...queued1,
+          checks: 2,
+          queueStatus: "Queue position: #5 · Up to about 1 minute",
+        },
+      ]),
+    );
+    expect(lines.filter((l) => l.includes("[IN QUEUE]"))).toHaveLength(2);
+    expect(lines.at(-1)).toContain("#5");
+  });
 });

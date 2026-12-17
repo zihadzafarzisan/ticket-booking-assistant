@@ -12,6 +12,7 @@ export default function ExactSeatPicker({
   targetSeats,
   exactSeatsOnly,
   refreshBrowserPage,
+  showToggles = true,
   showRefreshToggle = true,
   requiredSeats,
   rows = SEAT_ROWS,
@@ -27,6 +28,7 @@ export default function ExactSeatPicker({
   targetSeats: string[];
   exactSeatsOnly: boolean;
   refreshBrowserPage: boolean;
+  showToggles?: boolean;
   showRefreshToggle?: boolean;
   requiredSeats: number;
   rows?: readonly string[];
@@ -277,59 +279,61 @@ export default function ExactSeatPicker({
         </div>
       )}
 
-      <div className="sniper-toggles">
-        <label className={`check-row ${!hasTargetSeats ? "is-disabled" : ""}`}>
-          <input
-            type="checkbox"
-            data-testid="exact-seats-only-toggle"
-            disabled={!hasTargetSeats}
-            checked={hasTargetSeats && exactSeatsOnly}
-            onChange={(e) =>
-              onExactSeatsOnlyChange(hasTargetSeats ? e.target.checked : false)
-            }
-          />
-          <span>
-            <strong>
-              {hasTargetSeats && exactSeatsOnly
-                ? "Exact seats only (strict)"
-                : "Fallback to best available contiguous seats"}
-            </strong>
-            <small>
-              {!hasTargetSeats
-                ? "Select at least 1 exact seat above to enable strict exact-only mode."
-                : exactSeatsOnly
-                  ? "Only accept your exact selected seats. If any seat is taken mid-click, roll back cleanly and keep retrying."
-                  : "Try your exact seats first; if unavailable, automatically grab available seats starting in your preferred rows (with E → F → G fallback)."}
-            </small>
-            {hasTargetSeats &&
-              exactSeatsOnly &&
-              targetSeats.length < requiredSeats && (
-                <small className="toggle-warn">
-                  Select at least {requiredSeats} exact seat
-                  {requiredSeats === 1 ? "" : "s"} or lower seat count.
-                </small>
-              )}
-          </span>
-        </label>
-
-        {showRefreshToggle && (
-          <label className="check-row">
+      {showToggles && (
+        <div className="sniper-toggles">
+          <label className={`check-row ${!hasTargetSeats ? "is-disabled" : ""}`}>
             <input
               type="checkbox"
-              data-testid="refresh-browser-page-toggle"
-              checked={refreshBrowserPage}
-              onChange={(e) => onRefreshBrowserPageChange(e.target.checked)}
+              data-testid="exact-seats-only-toggle"
+              disabled={!hasTargetSeats}
+              checked={hasTargetSeats && exactSeatsOnly}
+              onChange={(e) =>
+                onExactSeatsOnlyChange(hasTargetSeats ? e.target.checked : false)
+              }
             />
             <span>
-              <strong>Live Cineplex page refresh</strong>
+              <strong>
+                {hasTargetSeats && exactSeatsOnly
+                  ? "Exact seats only (strict)"
+                  : "Fallback to best available contiguous seats"}
+              </strong>
               <small>
-                Keep a pre-warmed Cineplex tab refreshing on every check
-                alongside API checks for instant ticket-drop detection.
+                {!hasTargetSeats
+                  ? "Select at least 1 exact seat above to enable strict exact-only mode."
+                  : exactSeatsOnly
+                    ? "Only accept your exact selected seats. If any seat is taken mid-click, roll back cleanly and keep retrying."
+                    : "Try your exact seats first; if unavailable, automatically grab available seats starting in your preferred rows (with E → F → G fallback)."}
               </small>
+              {hasTargetSeats &&
+                exactSeatsOnly &&
+                targetSeats.length < requiredSeats && (
+                  <small className="toggle-warn">
+                    Select at least {requiredSeats} exact seat
+                    {requiredSeats === 1 ? "" : "s"} or lower seat count.
+                  </small>
+                )}
             </span>
           </label>
-        )}
-      </div>
+
+          {showRefreshToggle && (
+            <label className="check-row">
+              <input
+                type="checkbox"
+                data-testid="refresh-browser-page-toggle"
+                checked={refreshBrowserPage}
+                onChange={(e) => onRefreshBrowserPageChange(e.target.checked)}
+              />
+              <span>
+                <strong>Live Cineplex page refresh</strong>
+                <small>
+                  Keep a pre-warmed Cineplex tab refreshing on every check
+                  alongside API checks for instant ticket-drop detection.
+                </small>
+              </span>
+            </label>
+          )}
+        </div>
+      )}
     </section>
   );
 }

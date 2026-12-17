@@ -22,6 +22,7 @@ export type PageRefreshState =
   | "idle"
   | "warming"
   | "refreshing"
+  | "in_queue"
   | "drop_detected"
   | "selecting"
   | "handoff"
@@ -39,6 +40,9 @@ export interface PageRefreshResult {
   url: string;
   pageReady: boolean;
   dropDetected: boolean;
+  inQueue?: boolean;
+  queueStatus?: string;
+  reloaded?: boolean;
   availableSeatCount: number;
   availableTargetSeats: string[];
   warning?: string;
@@ -104,6 +108,7 @@ export interface BotTask {
   pageRefreshCount?: number;
   lastPageRefreshAt?: string;
   pageRefreshState?: PageRefreshState;
+  queueStatus?: string;
   dropDetectedAt?: string;
   consecutiveErrors?: number;
   lastPageUrl?: string;
@@ -173,6 +178,75 @@ export interface Snapshot {
   startedAt: string;
   version: string;
   seq?: number;
+}
+
+export function normalizePreferredShowtime(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const ampm = trimmed.match(/^(\d{1,2}):([0-5]\d)(?::[0-5]\d)?\s*(am|pm)$/i);
+  if (ampm) {
+    let hour = Number(ampm[1]);
+    const minute = ampm[2];
+    const meridiem = ampm[3].toLowerCase();
+    if (hour < 1 || hour > 12) return undefined;
+    if (meridiem === "am") {
+      if (hour === 12) hour = 0;
+    } else if (hour < 12) {
+      hour += 12;
+    }
+    return `${String(hour).padStart(2, "0")}:${minute}`;
+  }
+  const h24 = trimmed.match(/^(\d{1,2}):([0-5]\d)(?::[0-5]\d)?$/);
+  if (h24) {
+    const hour = Number(h24[1]);
+    if (hour < 0 || hour > 23) return undefined;
+    return `${String(hour).padStart(2, "0")}:${h24[2]}`;
+  }
+  return undefined;
+}
+
+export function extractHallNumber(raw: string): number | undefined {
+  const trimmed = raw.trim();
+  const bare = trimmed.match(/^#?(\d{1,3})$/);
+  if (bare) return Number(bare[1]);
+  const labeled = trimmed.match(/\bhall\s*(?:no\.?\s*|#\s*|-\s*)?(\d{1,3})\b/i);
+  if (labeled) return Number(labeled[1]);
+  return undefined;
+}
+
+export function matchesPreferredHall(
+  hall: { id: string; name: string },
+  preferredHall?: string,
+): boolean {
+  if (!preferredHall) return true;
+  const query = preferredHall.trim().toLowerCase();
+  if (!query) return true;
+  if (hall.id.toLowerCase() === query) return true;
+  const hallName = hall.name.toLowerCase();
+  const queryNum = extractHallNumber(query);
+  const hallNum = extractHallNumber(hallName);
+  const isPureNumberedHallQuery =
+    /^(?:#?\d{1,3}|hall\s*(?:no\.?\s*|#\s*|-\s*)?\d{1,3})$/i.test(query);
+  if (isPureNumberedHallQuery && queryNum !== undefined) {
+    return hallNum === queryNum;
+  }
+  if (queryNum !== undefined && hallNum !== undefined && queryNum !== hallNum) {
+    return false;
+  }
+  return hallName.includes(query);
+}
+
+export function matchesPreferredShowtime(
+  showTime: string,
+  preferredShowtime?: string,
+): boolean {
+  if (!preferredShowtime) return true;
+  const target = normalizePreferredShowtime(preferredShowtime);
+  if (!target) return false;
+  const actual =
+    normalizePreferredShowtime(showTime) || showTime.trim().slice(0, 5);
+  return actual === target;
 }
 
 export function validateTask(value: unknown): TaskInput {
@@ -284,12 +358,14 @@ export function validateTask(value: unknown): TaskInput {
   const preferredHall = text("preferredHall") || undefined;
   if (preferredHall && preferredHall.length > 100)
     throw new Error("Invalid preferredHall.");
-  const preferredShowtime = text("preferredShowtime") || undefined;
-  if (
-    preferredShowtime &&
-    !/^([01]\d|2[0-3]):[0-5]\d$/.test(preferredShowtime)
-  )
-    throw new Error("Preferred showtime must be in HH:MM 24-hour format.");
+  const rawPreferredShowtime = text("preferredShowtime") || undefined;
+  let preferredShowtime: string | undefined;
+  if (rawPreferredShowtime) {
+    const normalized = normalizePreferredShowtime(rawPreferredShowtime);
+    if (!normalized)
+      throw new Error("Preferred showtime must be in HH:MM 24-hour format.");
+    preferredShowtime = normalized;
+  }
   const mode = choices("mode", ["instant", "monitor"], "instant");
   const source = choices("source", ["live", "demo", "sandbox"], "live");
   const refreshBrowserPage =
@@ -323,6 +399,7 @@ export function validateTask(value: unknown): TaskInput {
         "premium",
         "vip",
         "lounger",
+        "regular-lounger",
         "couple",
         "wheelchair",
         "semi-recliner",

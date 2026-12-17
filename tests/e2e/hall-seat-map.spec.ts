@@ -68,7 +68,12 @@ test("Live Cineplex lists real hall numbers, renders interactive hall seat map w
   await expect(taskDialog.getByTestId("target-seats-input")).toHaveValue(
     "F5, F6",
   );
-  await expect(taskDialog.getByTestId("exact-seats-only-toggle")).toBeChecked();
+  await expect(taskDialog.getByTestId("mission-price-summary")).toContainText(
+    "৳1,200",
+  );
+  await expect(
+    taskDialog.getByTestId("exact-seats-only-toggle"),
+  ).toHaveCount(0);
 });
 
 test("TaskForm and MovieBooking hall selectors load real seat maps (incl. R->L order) and submit preferredHall + targetSeats", async ({
@@ -115,7 +120,9 @@ test("TaskForm and MovieBooking hall selectors load real seat maps (incl. R->L o
 
   await realMap.getByTestId("seat-picker-cell-E7").click();
   await realMap.getByTestId("seat-picker-cell-E8").click();
-  await dialog.getByTestId("exact-seats-only-toggle").check();
+  await expect(dialog.getByTestId("mission-price-summary")).toContainText(
+    "৳1,800",
+  );
 
   let submittedTaskForm: Record<string, unknown> | undefined;
   await page.route("**/api/tasks", async (route) => {
@@ -126,7 +133,7 @@ test("TaskForm and MovieBooking hall selectors load real seat maps (incl. R->L o
     });
   });
 
-  await dialog.getByRole("button", { name: "Find my seats" }).click();
+  await dialog.getByRole("button", { name: "Create mission" }).click();
   await expect(dialog.getByRole("alert")).toContainText(
     "Intercepted hall seat map payload.",
   );
@@ -134,8 +141,10 @@ test("TaskForm and MovieBooking hall selectors load real seat maps (incl. R->L o
     movieName: "Upcoming Film",
     preferredHall: "VIP Hall",
     targetSeats: ["E7", "E8"],
-    exactSeatsOnly: true,
     requiredSeats: 2,
+    mode: "monitor",
+    source: "live",
+    allowRowFallback: true,
   });
 
   await page.unroute("**/api/tasks");
@@ -171,7 +180,7 @@ test("TaskForm and MovieBooking hall selectors load real seat maps (incl. R->L o
   });
 
   await bookingDialog
-    .getByRole("button", { name: /Get seats & open payment/ })
+    .getByRole("button", { name: "Create mission", exact: true })
     .click();
   await expect(bookingDialog.getByRole("alert")).toContainText(
     "Intercepted movie booking hall payload.",

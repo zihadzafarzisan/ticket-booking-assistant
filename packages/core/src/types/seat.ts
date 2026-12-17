@@ -19,6 +19,7 @@ export type SeatCategory =
   | "wheelchair"
   | "regular"
   | "lounger"
+  | "regular-lounger"
   | "semi-recliner"
   | "recliner"
   | "royal";

@@ -22,7 +22,14 @@ import type {
   Movie,
   ShowtimeFilters,
 } from "../../packages/core/src";
-import type { Candidate, TaskInput } from "./contracts";
+import {
+  matchesPreferredHall,
+  matchesPreferredShowtime,
+  type Candidate,
+  type TaskInput,
+} from "./contracts";
+
+export { matchesPreferredHall, matchesPreferredShowtime };
 import type { DemoSandboxService } from "./demo-sandbox";
 import type { MonitorTarget } from "./live-adapter";
 
@@ -41,17 +48,11 @@ type SignalAwareAdapter = CinemaAdapter & {
 };
 
 function matchesHall(show: Showtime, preferredHall?: string): boolean {
-  if (!preferredHall) return true;
-  const query = preferredHall.trim().toLowerCase();
-  return (
-    show.hall.id.toLowerCase() === query ||
-    show.hall.name.toLowerCase().includes(query)
-  );
+  return matchesPreferredHall(show.hall, preferredHall);
 }
 
 function matchesShowtime(show: Showtime, preferredShowtime?: string): boolean {
-  if (!preferredShowtime) return true;
-  return show.time.slice(0, 5) === preferredShowtime;
+  return matchesPreferredShowtime(show.time, preferredShowtime);
 }
 
 export class DiscoveryService {

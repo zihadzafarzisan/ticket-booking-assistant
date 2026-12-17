@@ -1231,4 +1231,131 @@ describe("1s drop sniper, exact seats, live page refresh and telemetry", () => {
     expect(after2.status).toBe("awaiting_user");
     expect(after2.results[0].handoff?.reason).toBe("login_required");
   });
+
+  it("handles in_queue state without incrementing errors, deduplicates [IN QUEUE] logs, and updates queueStatus during reserve()", async () => {
+    const root = resolve(".bot-test-data");
+    await mkdir(root, { recursive: true });
+    const directory = await mkdtemp(resolve(root, "queue-runner-"));
+    roots.push(directory);
+    const store = new TaskStore(resolve(directory, "tasks.json"));
+
+    let phase: "queue" | "admitted" = "queue";
+    const refreshPage = vi.fn(async () => {
+      if (phase === "queue") {
+        return {
+          refreshedAt: new Date().toISOString(),
+          latencyMs: 12,
+          url: "https://starcineplex.com/shows/show-q/seats",
+          pageReady: false,
+          dropDetected: false,
+          inQueue: true,
+          queueStatus: "Queue position: #12 · Up to about 2 minutes",
+          reloaded: false,
+          availableSeatCount: 0,
+          availableTargetSeats: [],
+        };
+      }
+      return {
+        refreshedAt: new Date().toISOString(),
+        latencyMs: 8,
+        url: "https://starcineplex.com/shows/show-q/seats",
+        pageReady: true,
+        dropDetected: true,
+        inQueue: false,
+        reloaded: false,
+        availableSeatCount: 2,
+        availableTargetSeats: ["E5", "E6"],
+      };
+    });
+
+    const reserve = vi.fn(
+      async (
+        _taskId: string,
+        show: Candidate["showtime"],
+        _input: unknown,
+        _signal: AbortSignal,
+        options?: { onQueueState?: (s: { inQueue: boolean; queueStatus?: string; url: string }) => void },
+      ) => {
+        options?.onQueueState?.({
+          inQueue: true,
+          queueStatus: "Queue position: #1",
+          url: show.bookingUrl,
+        });
+        options?.onQueueState?.({
+          inQueue: false,
+          url: show.bookingUrl,
+        });
+        return {
+          status: "awaiting_payment" as const,
+          message: "Seats E5, E6 locked.",
+          url: "https://starcineplex.com/checkout?seats=E5,E6",
+          selectedSeats: ["E5", "E6"],
+        };
+      },
+    );
+
+    const browser: BrowserPort = {
+      status: () => ({ connected: true, pages: 1, headless: true }),
+      openSession: vi.fn(async () => {}),
+      refreshPage,
+      reserve,
+      cancel: vi.fn(async () => {}),
+      focus: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+    };
+
+    const search = vi.fn(async () => []);
+    const runner = new BotRunner(
+      store,
+      {
+        search,
+        resolveMonitorTarget: () => ({
+          url: "https://starcineplex.com/shows/show-q/seats",
+        }),
+      },
+      browser,
+    );
+    runners.push(runner);
+    await runner.init();
+
+    const task = await runner.create(
+      input({
+        mode: "monitor",
+        source: "live",
+        autoReserve: true,
+        refreshBrowserPage: true,
+        targetSeats: ["E5", "E6"],
+        exactSeatsOnly: true,
+        intervalSeconds: 10,
+      }),
+    );
+
+    // Tick 1 enters queue
+    await runner.check(task.id);
+    const queued1 = runner.get(task.id);
+    expect(queued1.status).toBe("monitoring");
+    expect(queued1.pageRefreshState).toBe("in_queue");
+    expect(queued1.queueStatus).toBe("Queue position: #12 · Up to about 2 minutes");
+    expect(queued1.consecutiveErrors).toBe(0);
+    expect(queued1.pageRefreshCount).toBe(0);
+    expect(search).toHaveBeenCalledTimes(1);
+
+    // Tick 2 stays in queue (fast-path: 0 upstream API searches, deduplicated [IN QUEUE] log)
+    await runner.check(task.id);
+    const queued2 = runner.get(task.id);
+    expect(queued2.pageRefreshState).toBe("in_queue");
+    expect(queued2.consecutiveErrors).toBe(0);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(
+      queued2.logs.filter((l) => l.message.includes("[IN QUEUE]")),
+    ).toHaveLength(1);
+
+    // Tick 3: admitted onto live seat map -> immediately locks E5, E6!
+    phase = "admitted";
+    await runner.check(task.id);
+    const finalTask = runner.get(task.id);
+    expect(finalTask.status).toBe("awaiting_payment");
+    expect(finalTask.queueStatus).toBeUndefined();
+    expect(reserve).toHaveBeenCalledOnce();
+  });
 });

@@ -14,7 +14,11 @@ import type {
 } from "../../packages/core/src";
 import { LiveInventoryService } from "./live-inventory";
 import { explainMovieAvailability } from "./availability";
-import type { TaskInput } from "./contracts";
+import {
+  matchesPreferredHall,
+  matchesPreferredShowtime,
+  type TaskInput,
+} from "./contracts";
 import type { LiveSeatMapLayout, LiveShow } from "./live-types";
 
 export interface MonitorTarget {
@@ -109,7 +113,6 @@ export class LiveStarCineplexAdapter extends StarCineplexAdapter {
         .map((movie) => movie.id),
     );
     if (!movieIds.size) return undefined;
-    const preferredHall = input.preferredHall?.trim().toLowerCase();
     const matching = live.shows
       .filter(
         (show) =>
@@ -120,11 +123,8 @@ export class LiveStarCineplexAdapter extends StarCineplexAdapter {
           matchesLocation(show, input.locationIds) &&
           (!input.preferredTimes.length ||
             input.preferredTimes.includes(getTimeSlot(show.time))) &&
-          (!preferredHall ||
-            show.hall.id.toLowerCase() === preferredHall ||
-            show.hall.name.toLowerCase().includes(preferredHall)) &&
-          (!input.preferredShowtime ||
-            show.time.slice(0, 5) === input.preferredShowtime),
+          matchesPreferredHall(show.hall, input.preferredHall) &&
+          matchesPreferredShowtime(show.time, input.preferredShowtime),
       )
       .sort((a, b) => {
         const rank = (s: LiveShow) =>

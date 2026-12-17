@@ -27,17 +27,11 @@ test("catalog flags without shows are not advertised as running; the watch task 
     .click();
   const dialog = page.getByRole("dialog");
   await expect(
-    dialog.getByText("No shows announced", { exact: true }),
+    dialog.getByRole("heading", { name: "Unannounced Film", exact: true }),
   ).toBeVisible();
   await dialog.getByLabel("Booking date", { exact: true }).fill(date);
-  await expect(
-    dialog.getByRole("heading", {
-      name: "Shows not published for this date",
-      exact: true,
-    }),
-  ).toBeVisible();
   await dialog
-    .getByRole("button", { name: "Watch selected date", exact: true })
+    .getByRole("button", { name: "Create mission", exact: true })
     .click();
   await expect(
     page.getByRole("heading", {
@@ -68,9 +62,10 @@ test("catalog flags without shows are not advertised as running; the watch task 
     .getByRole("button", { name: "Adjust search", exact: true })
     .click();
   const edit = page.getByRole("dialog");
-  await expect(
-    edit.getByRole("note", { name: "Current search availability" }),
-  ).toContainText("There is no seat page to open yet");
+  await expect(edit.getByLabel("Movie name", { exact: true })).toHaveValue(
+    "Unannounced Film",
+  );
+  await expect(edit.getByTestId("real-seat-map")).toBeVisible();
   await page.screenshot({
     path: "test-results/unpublished-adjust-search.png",
     fullPage: true,

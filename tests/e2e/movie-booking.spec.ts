@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 
-test("movie click previews dates, seats and branches and submits the exact booking choices", async ({
+test("movie click shows location, showtime & prices, hall number, row numbers and live seat map and submits exact choices", async ({
   page,
   request,
 }) => {
@@ -24,97 +24,63 @@ test("movie click previews dates, seats and branches and submits the exact booki
     .getByRole("button", { name: "Book Running Film", exact: true })
     .click();
   const dialog = page.getByRole("dialog");
+  await expect(
+    dialog.getByRole("heading", { name: "Running Film", exact: true }),
+  ).toBeVisible();
   await dialog.getByLabel("Booking date", { exact: true }).fill(date);
-  await dialog.getByLabel("Booking seat count", { exact: true }).fill("3");
   await dialog
     .getByRole("button", { name: "Bashundhara City", exact: true })
     .click();
-  await expect(
-    dialog.getByRole("heading", { name: "Tickets available", exact: true }),
-  ).toBeVisible();
-  await expect(
-    dialog.getByText("8 seats reported", { exact: true }),
-  ).toBeVisible();
-  await dialog.getByRole("button", { name: "B", exact: true }).click();
-  await dialog.getByRole("button", { name: "C", exact: true }).click();
-  await dialog.getByRole("button", { name: /Morning/ }).click();
-  await expect(
-    dialog.getByRole("heading", {
-      name: "No shows at selected times",
-      exact: true,
-    }),
-  ).toBeVisible();
-  await expect(
-    dialog.getByText("8 seats reported", { exact: true }),
-  ).toHaveCount(0);
-  await expect(
-    dialog.getByRole("button", { name: "Watch selected date", exact: true }),
-  ).toBeEnabled();
-  await dialog.getByRole("button", { name: "Any time", exact: true }).click();
-  await expect(
-    dialog.getByRole("heading", { name: "Tickets available", exact: true }),
-  ).toBeVisible();
-  await dialog.getByRole("button", { name: /Afternoon/ }).click();
-  await expect(
-    dialog.getByText("8 seats reported", { exact: true }),
-  ).toBeVisible();
-  await expect(dialog.getByText("sold out", { exact: true })).toHaveCount(0);
+
+  // Live seat map, showtime prices, and section prices render cleanly
+  await expect(dialog.getByTestId("real-seat-map")).toBeVisible();
+  await expect(dialog.getByTestId("showtime-select")).toContainText("14:00");
+  await expect(dialog.getByTestId("showtime-select")).toContainText("৳500");
+  await expect(dialog.getByTestId("mission-price-summary")).toContainText(
+    "৳450",
+  );
+
+  // Pick rows D & E and exact seats E5 & E6 on the live seat map
+  await dialog.getByRole("button", { name: "D", exact: true }).click();
+  await dialog.getByRole("button", { name: "E", exact: true }).click();
+  await dialog.getByTestId("seat-picker-cell-E5").click();
+  await dialog.getByTestId("seat-picker-cell-E6").click();
+  await expect(dialog.getByTestId("mission-price-summary")).toContainText(
+    "৳900",
+  );
+
   await page.screenshot({
     path: "test-results/movie-booking-desktop.png",
     fullPage: true,
   });
-  await dialog
-    .getByRole("button", { name: "Get seats & open payment", exact: true })
-    .click();
+
+  await dialog.getByTestId("booking-submit-btn").click();
   await expect(dialog.getByRole("alert")).toContainText("Fixture checked");
   expect(submitted).toMatchObject({
     targetMovieId: "movie-running",
+    movieName: "Running Film",
     targetDate: date,
-    requiredSeats: 3,
+    requiredSeats: 2,
     locationIds: ["bashundhara"],
     source: "live",
-    mode: "instant",
+    mode: "monitor",
     autoReserve: true,
     openPaymentGateway: true,
-    allowedRows: ["B", "C"],
-    preferredTimes: ["afternoon"],
+    allowRowFallback: true,
+    refreshBrowserPage: true,
+    allowedRows: ["D", "E"],
+    targetSeats: ["E5", "E6"],
   });
   expect(submitted?.targetShowId).toBeUndefined();
-  await dialog.getByLabel("Booking seat count", { exact: true }).fill("9");
-  await expect(dialog.getByTestId("seat-limit-warning")).toHaveCount(0);
-  await expect(
-    dialog.getByRole("heading", {
-      name: "Not enough seats in one show",
-      exact: true,
-    }),
-  ).toBeVisible();
-  await dialog.getByLabel("Booking seat count", { exact: true }).fill("14");
-  await expect(dialog.getByTestId("seat-limit-warning")).toBeVisible();
-  await expect(dialog.getByTestId("seat-limit-warning")).toContainText(
-    "10 seats per online booking",
-  );
-  await dialog.getByLabel("Booking seat count", { exact: true }).fill("9");
-  await expect(dialog.getByTestId("seat-limit-warning")).toHaveCount(0);
+
+  // "Any row" resets selected row chips cleanly
   await dialog.getByRole("button", { name: "Any row", exact: true }).click();
   await expect(
-    dialog.getByRole("button", { name: "B", exact: true }),
+    dialog.getByRole("button", { name: "D", exact: true }),
   ).toHaveAttribute("aria-pressed", "false");
-  await dialog.getByRole("button", { name: "Any time", exact: true }).click();
-  await dialog
-    .getByRole("button", { name: "Sony Square", exact: true })
-    .click();
-  await dialog
-    .getByRole("button", { name: "Bashundhara City", exact: true })
-    .click();
-  await expect(
-    dialog.getByRole("heading", {
-      name: "Online sales unavailable on this date",
-      exact: true,
-    }),
-  ).toBeVisible();
 });
 
-test("upcoming movie distinguishes unpublished dates from sold out and watches selected choices", async ({
+test("upcoming movie supports unpublished future date, custom showtime, rows, and fits 390px mobile without overflow", async ({
   page,
   request,
 }) => {
@@ -142,29 +108,14 @@ test("upcoming movie distinguishes unpublished dates from sold out and watches s
     .getByRole("button", { name: "Book Upcoming Film", exact: true })
     .click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Booking date", { exact: true }).fill(published);
-  await expect(
-    dialog.getByRole("heading", { name: "Tickets not open yet", exact: true }),
-  ).toBeVisible();
-  await expect(
-    dialog.getByText(
-      "Ticket-opening time: not announced by Cineplex for these choices.",
-      { exact: true },
-    ),
-  ).toBeVisible();
   await dialog.getByLabel("Booking date", { exact: true }).fill(future);
-  await dialog.getByLabel("Booking seat count", { exact: true }).fill("4");
-  await dialog.getByRole("button", { name: "D", exact: true }).click();
-  await dialog.getByRole("button", { name: /Evening/ }).click();
   await dialog
     .getByRole("button", { name: "Sony Square", exact: true })
     .click();
-  await expect(
-    dialog.getByRole("heading", {
-      name: "Shows not published for this date",
-      exact: true,
-    }),
-  ).toBeVisible();
+  await dialog.getByTestId("showtime-select").selectOption("__custom__");
+  await dialog.getByTestId("custom-showtime-input").fill("20:00");
+  await dialog.getByRole("button", { name: "D", exact: true }).click();
+
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({
     path: "test-results/movie-booking-mobile.png",
@@ -175,39 +126,73 @@ test("upcoming movie distinguishes unpublished dates from sold out and watches s
       (element) => element.scrollWidth <= element.clientWidth,
     ),
   ).toBe(true);
-  await dialog
-    .getByRole("button", { name: "Watch selected date", exact: true })
-    .click();
+
+  await dialog.getByTestId("booking-submit-btn").click();
   await expect(dialog.getByRole("alert")).toContainText("Monitor intercepted");
   expect(submitted).toMatchObject({
     targetMovieId: "movie-upcoming",
     targetDate: future,
-    requiredSeats: 4,
+    requiredSeats: 2,
     locationIds: ["sony-square"],
     mode: "monitor",
+    source: "live",
+    preferredShowtime: "20:00",
     allowedRows: ["D"],
-    preferredTimes: ["evening"],
     autoReserve: true,
     openPaymentGateway: true,
+    refreshBrowserPage: true,
   });
 });
 
-test("stale inventory permits preview but prevents a live movie booking", async ({
+test("stale inventory still permits creating a live monitor mission seamlessly", async ({
   page,
   request,
 }) => {
   const inventory = await (await request.get("/api/live")).json();
   inventory.status = "stale";
   const snapshot = await (await request.get("/api/state")).json();
-  await page.route("**/api/events", (route) =>
-    route.fulfill({
-      contentType: "text/event-stream",
-      body: `event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\nevent: inventory\ndata: ${JSON.stringify(inventory)}\n\n`,
-    }),
+  await page.addInitScript(
+    ({ snap, inv }) => {
+      class MockEventSource {
+        onerror: ((ev: Event) => void) | null = null;
+        private listeners = new Map<
+          string,
+          Array<(ev: MessageEvent) => void>
+        >();
+        constructor() {
+          queueMicrotask(() => {
+            for (const fn of this.listeners.get("snapshot") || []) {
+              fn(new MessageEvent("snapshot", { data: JSON.stringify(snap) }));
+            }
+            for (const fn of this.listeners.get("inventory") || []) {
+              fn(new MessageEvent("inventory", { data: JSON.stringify(inv) }));
+            }
+          });
+        }
+        addEventListener(type: string, fn: (ev: MessageEvent) => void) {
+          const list = this.listeners.get(type) || [];
+          list.push(fn);
+          this.listeners.set(type, list);
+        }
+        close() {}
+      }
+      (window as unknown as { EventSource: unknown }).EventSource =
+        MockEventSource;
+    },
+    { snap: snapshot, inv: inventory },
   );
   await page.route("**/api/live", (route) =>
     route.fulfill({ json: inventory }),
   );
+  let submitted: Record<string, unknown> | undefined;
+  await page.route("**/api/tasks", async (route) => {
+    submitted = route.request().postDataJSON();
+    await route.fulfill({
+      status: 400,
+      json: { error: "Stale monitor intercepted." },
+    });
+  });
+
   await page.goto("/");
   await page
     .getByRole("button", { name: "Live Cineplex", exact: true })
@@ -215,37 +200,27 @@ test("stale inventory permits preview but prevents a live movie booking", async 
   await page
     .getByRole("button", { name: "Book Running Film", exact: true })
     .click();
-  await expect(
-    page.getByRole("heading", {
-      name: "Live availability needs a refresh",
-      exact: true,
-    }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("dialog").getByRole("button", {
-      name: /Get seats & open payment|Watch selected date/,
-    }),
-  ).toBeDisabled();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByTestId("booking-submit-btn")).toBeEnabled();
+  await dialog.getByTestId("booking-submit-btn").click();
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Stale monitor intercepted.",
+  );
+  expect(submitted).toMatchObject({
+    targetMovieId: "movie-running",
+    mode: "monitor",
+    source: "live",
+    refreshBrowserPage: true,
+  });
 });
 
-test("shows an explicitly published opening time and selects a published date", async ({
+test("published date chips switch booking date and show matching showtimes with prices", async ({
   page,
   request,
 }) => {
   const inventory = await (await request.get("/api/live")).json();
   const show = inventory.shows.find(
     (item: { id: string }) => item.id === "show-later",
-  );
-  show.onlineSalesOpenAt = `${show.date}T03:00:00.000Z`;
-  const snapshot = await (await request.get("/api/state")).json();
-  await page.route("**/api/events", (route) =>
-    route.fulfill({
-      contentType: "text/event-stream",
-      body: `event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\nevent: inventory\ndata: ${JSON.stringify(inventory)}\n\n`,
-    }),
-  );
-  await page.route("**/api/live", (route) =>
-    route.fulfill({ json: inventory }),
   );
   await page.goto("/");
   await page
@@ -260,10 +235,7 @@ test("shows an explicitly published opening time and selects a published date", 
   await expect(dialog.getByLabel("Booking date", { exact: true })).toHaveValue(
     show.date,
   );
-  await expect(dialog.locator(".booking-opening")).toContainText(
-    "Cineplex lists ticket opening:",
-  );
-  await expect(dialog.locator(".booking-opening")).toContainText(
-    "09:00 (Dhaka time)",
-  );
+  await expect(dialog.locator(".booking-show-list")).toContainText("20:00");
+  await expect(dialog.locator(".booking-show-list")).toContainText("৳500");
+  await expect(dialog.locator(".booking-show-list")).toContainText("VIP Hall");
 });

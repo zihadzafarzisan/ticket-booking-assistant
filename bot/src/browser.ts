@@ -33,6 +33,27 @@ export { normalizeSeatLabel };
 export type { HandoffReason, PageRefreshResult, PageRefreshState };
 export type BrowserHandoff = Handoff;
 
+export interface QueueStateUpdate {
+  inQueue: boolean;
+  queueStatus?: string;
+  url: string;
+}
+
+export interface ReserveOptions {
+  onQueueState?: (state: QueueStateUpdate) => void;
+}
+
+export interface WaitingRoomDetection {
+  inQueue: boolean;
+  isCaptcha: boolean;
+  queueStatus?: string;
+  navigating?: boolean;
+}
+
+export interface RefreshPageOptions {
+  queueWaitSliceMs?: number;
+}
+
 export interface BrowserPort {
   status(): BrowserStatus;
   onDisconnect?(listener: () => void): () => void;
@@ -43,12 +64,14 @@ export interface BrowserPort {
     targetUrl: string,
     input: TaskInput,
     signal: AbortSignal,
+    options?: RefreshPageOptions,
   ): Promise<PageRefreshResult>;
   reserve(
     taskId: string,
     showtime: Showtime,
     input: TaskInput,
     signal: AbortSignal,
+    options?: ReserveOptions,
   ): Promise<BrowserHandoff>;
   focus(
     taskId: string,
@@ -69,6 +92,697 @@ const SEAT_DOM_SELECTOR = [
   'button[aria-label*="seat" i]',
   'button[title*="seat" i]',
 ].join(", ");
+
+const WAITING_ROOM_SELECTOR = [
+  '[data-testid="waiting-room"]',
+  '[data-testid="waiting-room-holding"]',
+  '[data-testid="waiting-room-checking"]',
+  '[data-testid="waiting-room-refused"]',
+  '[data-testid="waiting-room-turnstile"]',
+  "[data-queue-position]",
+  "[data-waiting-room]",
+  "#MainPart_lbUsersInLineAheadOfYou",
+].join(", ");
+
+const CHALLENGE_OR_LOGIN_SELECTOR = [
+  'input[type="password"]',
+  'input[autocomplete="one-time-code"]',
+  'input[name*="otp" i]',
+  'iframe[src*="recaptcha"]',
+  'iframe[src*="hcaptcha"]',
+  'iframe[src*="challenges.cloudflare.com"]',
+  "[data-sitekey]",
+  '[data-testid="waiting-room-turnstile"]',
+  '[aria-label*="Quick check that you are a person" i]',
+].join(", ");
+
+const CAPTCHA_TEXT_PATTERN =
+  /\b(verify you are human|checking if the site connection is secure|quick check that you are a person|complete the security check)\b/i;
+
+const QUEUE_URL_PATH_PATTERN =
+  /(?:^|\/)(?:queue|waiting-?room|wait-?room|virtual-?queue|lineup|lobby)(?:\/|\?|$)/i;
+
+const QUEUE_HOST_PATTERN =
+  /(?:^|\.)queue-it\.net$|^(?:queue|waitingroom|waitroom)\./i;
+
+const QUEUE_TEXT_PATTERNS: RegExp[] = [
+  /\byou are (?:now )?in (?:the )?(?:virtual )?(?:queue|line|waiting room)\b/i,
+  /\bwaiting room\b/i,
+  /\bvirtual queue\b/i,
+  /\bqueue position\b/i,
+  /\bposition in (?:the )?(?:queue|line)\b/i,
+  /\bnumber (?:of people )?(?:in line|ahead of you)\b/i,
+  /\b(?:users?|people) ahead of you\b/i,
+  /\bestimated wait(?:ing)? time\b/i,
+  /\bwait(?:ing)? for your turn\b/i,
+  /\b(?:when )?it(?:'|’)?s (?:almost )?your turn\b/i,
+  /\btime until the sale opens\b/i,
+  /\bkeep this page open to keep your place\b/i,
+  /\bkeep this page open\.?\s+you will go to the seat map automatically\b/i,
+  /\b(?:no need to|do not|don['’]t) refresh\b.*\b(?:queue|line|spot|place|position|turn|lose|draw|automatically|updates by itself)\b/i,
+  /\b(?:queue|line|spot|place|position|turn|draw)\b.*\b(?:no need to|do not|don['’]t) refresh\b/i,
+  /\bplease wait\b.*\b(?:queue|your turn|redirect(?:ed|ing)?|seat\s*map|booking)\b/i,
+  /\bautomatically (?:redirect(?:ed|ing)?|forward(?:ed|ing)?|enter)\b.*\b(?:turn|queue|seat|booking|available)\b/i,
+  /\b(?:queue|waiting)\b.*\bautomatically (?:redirect|forward)/i,
+  /\bhigh (?:traffic|demand)\b.*\b(?:queue|waiting|line|redirect)\b/i,
+  /\b(?:checking admission|entering (?:the )?queue|joining (?:the )?queue|verifying (?:your )?queue|holding your place)\b/i,
+];
+
+function truncateQueueStatus(raw: string, maxLen = 140): string {
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+export interface WaitingRoomDomSignals {
+  hasCaptcha?: boolean;
+  hasSeats?: boolean;
+  hasWaitingRoomTestId?: boolean;
+  hasQueueSessionStorage?: boolean;
+  waitingRoomKind?: "checking" | "holding" | "queue" | "refused";
+  waitingRoomPosition?: string;
+  waitingRoomCountdown?: string;
+  waitingRoomOpensAt?: string;
+  waitingRoomNotice?: string;
+}
+
+export function classifyWaitingRoom(
+  rawUrl: string,
+  bodyText: string,
+  dom: WaitingRoomDomSignals = {},
+): WaitingRoomDetection {
+  const cleanBody = bodyText || "";
+
+  // Strict safety rule: CAPTCHA / Cloudflare Turnstile is NEVER a passive queue.
+  if (dom.hasCaptcha || CAPTCHA_TEXT_PATTERN.test(cleanBody)) {
+    return { inQueue: false, isCaptcha: true };
+  }
+
+  // If live seats are already visible and no explicit TenantWaitingRoom overlay is mounted,
+  // we are on the live seat map (not in a waiting room), even if admission tokens remain in sessionStorage.
+  if (dom.hasSeats && !dom.hasWaitingRoomTestId) {
+    return { inQueue: false, isCaptcha: false };
+  }
+
+  const lines = cleanBody
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+
+  // 1. Star Cineplex / Ki Chole exact TenantWaitingRoom in-place DOM selectors
+  if (dom.hasWaitingRoomTestId) {
+    const parts: string[] = [];
+    if (dom.waitingRoomKind === "holding") {
+      parts.push("Pre-sale holding room");
+      if (dom.waitingRoomOpensAt) parts.push(dom.waitingRoomOpensAt);
+      if (dom.waitingRoomCountdown) parts.push(dom.waitingRoomCountdown);
+    } else if (dom.waitingRoomKind === "checking") {
+      parts.push("Checking Cineplex queue admission");
+    } else if (dom.waitingRoomKind === "refused") {
+      parts.push(
+        dom.waitingRoomNotice ||
+          "Cineplex queue busy — holding tab open without refreshing",
+      );
+    } else {
+      if (dom.waitingRoomPosition) {
+        parts.push(
+          /position|#|ahead/i.test(dom.waitingRoomPosition)
+            ? dom.waitingRoomPosition
+            : `Queue position: ${dom.waitingRoomPosition}`,
+        );
+      }
+      const etaLine = lines.find((line) =>
+        /\b(up to about \d+|estimated wait|minute|second|ahead of you)\b/i.test(
+          line,
+        ),
+      );
+      if (etaLine && !parts.some((p) => p.includes(etaLine))) {
+        parts.push(etaLine);
+      }
+    }
+    if (
+      dom.waitingRoomNotice &&
+      !parts.some((p) => p.includes(dom.waitingRoomNotice!))
+    ) {
+      parts.push(dom.waitingRoomNotice);
+    }
+    const queueStatus = truncateQueueStatus(
+      parts.filter(Boolean).join(" · ") ||
+        "In Cineplex virtual queue (holding place without refreshing)",
+    );
+    return { inQueue: true, isCaptcha: false, queueStatus };
+  }
+
+  // 2. Active queue/waiting-room/admission session token in window.sessionStorage
+  //    while seats have not mounted yet -> NEVER reload (reloading fires /queue/<id>/leave!).
+  if (dom.hasQueueSessionStorage) {
+    const informative = lines.find((line) =>
+      /\b(position|ahead of you|estimated wait|up to about|minute|opens at|countdown|checking admission|queue|waiting room)\b/i.test(
+        line,
+      ),
+    );
+    return {
+      inQueue: true,
+      isCaptcha: false,
+      queueStatus: truncateQueueStatus(
+        informative ||
+          "Holding active Cineplex queue session (no refresh)",
+      ),
+    };
+  }
+
+  // 2. Generic virtual queue URL & visible-text detection
+  let urlMatches = false;
+  try {
+    const parsed = new URL(rawUrl);
+    urlMatches =
+      QUEUE_HOST_PATTERN.test(parsed.hostname) ||
+      QUEUE_URL_PATH_PATTERN.test(parsed.pathname);
+  } catch {
+    urlMatches = false;
+  }
+
+  const textMatches = QUEUE_TEXT_PATTERNS.some((pattern) =>
+    pattern.test(cleanBody),
+  );
+
+  if (!urlMatches && !textMatches) {
+    return { inQueue: false, isCaptcha: false };
+  }
+
+  const informative = lines.filter((line) =>
+    /\b(position|ahead of you|in line|estimated wait|wait(?:ing)? time|up to about|minute|second|opens at|countdown|your turn|in (?:the )?(?:virtual )?queue|waiting room|do not refresh|don['’]t refresh)\b/i.test(
+      line,
+    ),
+  );
+  const picked: string[] = [];
+  for (const line of informative) {
+    if (
+      !picked.some(
+        (existing) => existing.includes(line) || line.includes(existing),
+      )
+    ) {
+      picked.push(line);
+      if (picked.length === 2) break;
+    }
+  }
+  const queueStatus = truncateQueueStatus(
+    picked.join(" · ") ||
+      "In Cineplex virtual queue (holding place without refreshing)",
+  );
+  return { inQueue: true, isCaptcha: false, queueStatus };
+}
+
+export async function detectWaitingRoom(
+  page: Page,
+  wasInQueue = false,
+): Promise<WaitingRoomDetection> {
+  if (page.isClosed()) {
+    return { inQueue: false, isCaptcha: false };
+  }
+  try {
+    const url = page.url();
+    const snapshot = await page.evaluate((seatSelector) => {
+      const isVisible = (el: Element | null): boolean => {
+        if (!el || !(el instanceof HTMLElement)) return false;
+        const style = window.getComputedStyle(el);
+        if (
+          style.display === "none" ||
+          style.visibility === "hidden" ||
+          Number(style.opacity) === 0
+        ) {
+          return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      const textOf = (selector: string): string | undefined => {
+        const el = document.querySelector(selector);
+        if (!el || !isVisible(el)) return undefined;
+        const t = (el.textContent || "").replace(/\s+/g, " ").trim();
+        return t || undefined;
+      };
+
+      const turnstileWr = document.querySelector(
+        '[data-testid="waiting-room-turnstile"]',
+      );
+      const turnstileInputs = Array.from(
+        document.querySelectorAll<HTMLInputElement>(
+          'input[name="cf-turnstile-response"]',
+        ),
+      );
+      const hasUnresolvedTurnstile = turnstileInputs.some(
+        (input) => !input.value.trim(),
+      );
+      const captchaEl = Array.from(
+        document.querySelectorAll(
+          'iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], [data-sitekey], [aria-label*="Quick check that you are a person" i]',
+        ),
+      ).find((el) => isVisible(el));
+      const hasCaptcha =
+        isVisible(turnstileWr) || hasUnresolvedTurnstile || Boolean(captchaEl);
+
+      const wrMain = document.querySelector('[data-testid="waiting-room"]');
+      const wrHolding = document.querySelector(
+        '[data-testid="waiting-room-holding"]',
+      );
+      const wrChecking = document.querySelector(
+        '[data-testid="waiting-room-checking"]',
+      );
+      const wrRefused = document.querySelector(
+        '[data-testid="waiting-room-refused"]',
+      );
+      const wrGeneric = document.querySelector(
+        "[data-queue-position], [data-waiting-room], #MainPart_lbUsersInLineAheadOfYou",
+      );
+
+      let waitingRoomKind:
+        | "checking"
+        | "holding"
+        | "queue"
+        | "refused"
+        | undefined;
+      if (isVisible(wrMain)) waitingRoomKind = "queue";
+      else if (isVisible(wrHolding)) waitingRoomKind = "holding";
+      else if (isVisible(wrChecking)) waitingRoomKind = "checking";
+      else if (isVisible(wrRefused)) waitingRoomKind = "refused";
+      else if (isVisible(wrGeneric)) waitingRoomKind = "queue";
+
+      const hasSeats = Array.from(document.querySelectorAll(seatSelector)).some(
+        (el) => isVisible(el),
+      );
+
+      let hasQueueSessionStorage = false;
+      try {
+        for (let i = 0; i < window.sessionStorage.length; i++) {
+          const k = window.sessionStorage.key(i);
+          if (k && /queue|waiting.?room|admission/i.test(k)) {
+            const val = window.sessionStorage.getItem(k);
+            if (val && val.trim().length > 0) {
+              hasQueueSessionStorage = true;
+              break;
+            }
+          }
+        }
+      } catch {
+        // Ignore cross-origin / restricted sessionStorage access.
+      }
+
+      const waitingRoomPosition =
+        textOf('[data-testid="waiting-room-position"]') ||
+        textOf("[data-queue-position]") ||
+        textOf("#MainPart_lbUsersInLineAheadOfYou");
+      const waitingRoomCountdown = textOf(
+        '[data-testid="waiting-room-countdown"]',
+      );
+      const waitingRoomOpensAt = textOf(
+        '[data-testid="waiting-room-opens-at"]',
+      );
+      const waitingRoomNotice = textOf('[data-testid="waiting-room-notice"]');
+      const bodyText = (document.body?.innerText || "").slice(0, 4000);
+
+      return {
+        hasCaptcha,
+        hasSeats,
+        hasWaitingRoomTestId: Boolean(waitingRoomKind),
+        hasQueueSessionStorage,
+        waitingRoomKind,
+        waitingRoomPosition,
+        waitingRoomCountdown,
+        waitingRoomOpensAt,
+        waitingRoomNotice,
+        bodyText,
+      };
+    }, SEAT_DOM_SELECTOR);
+
+    return classifyWaitingRoom(url, snapshot.bodyText, snapshot);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if (
+      wasInQueue &&
+      /Execution context was destroyed|Cannot find context|Frame was detached|navigation/i.test(
+        msg,
+      )
+    ) {
+      return { inQueue: true, isCaptcha: false, navigating: true };
+    }
+    return { inQueue: false, isCaptcha: false };
+  }
+}
+
+type SettleOutcome = "seats" | "queue" | "captcha" | "navigated" | "timeout";
+
+/**
+ * In-page MutationObserver that settles in <1-3ms the exact moment a freshly
+ * loaded show page mounts EITHER seats, Star Cineplex's async TenantWaitingRoom
+ * (which probes GET /api/queue/<id>/active for up to ~3s), queue sessionStorage,
+ * or a Turnstile/CAPTCHA challenge — closing the queue-probe reload race.
+ */
+async function observeInitialPageSettle(
+  page: Page,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<SettleOutcome> {
+  if (page.isClosed()) return "timeout";
+  signal.throwIfAborted();
+  const evalPromise = page
+    .evaluate(
+      ({ seatSelector, wrSelector, maxMs }) =>
+        new Promise<"seats" | "queue" | "captcha" | "timeout">((resolve) => {
+          const isVisible = (el: Element | null): boolean => {
+            if (!el || !(el instanceof HTMLElement)) return false;
+            const style = window.getComputedStyle(el);
+            if (
+              style.display === "none" ||
+              style.visibility === "hidden" ||
+              Number(style.opacity) === 0
+            ) {
+              return false;
+            }
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          };
+          const hasQueueStorage = (): boolean => {
+            try {
+              for (let i = 0; i < window.sessionStorage.length; i++) {
+                const k = window.sessionStorage.key(i);
+                if (k && /queue|waiting.?room|admission/i.test(k)) {
+                  const val = window.sessionStorage.getItem(k);
+                  if (val && val.trim().length > 0) return true;
+                }
+              }
+            } catch {
+              /* ignore */
+            }
+            return false;
+          };
+          const check = (): "seats" | "queue" | "captcha" | undefined => {
+            const turnstile = document.querySelector(
+              '[data-testid="waiting-room-turnstile"]',
+            );
+            const captchaEl = Array.from(
+              document.querySelectorAll(
+                'iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], [data-sitekey], [aria-label*="Quick check that you are a person" i]',
+              ),
+            ).find((el) => isVisible(el));
+            const unresolvedTurnstile = Array.from(
+              document.querySelectorAll<HTMLInputElement>(
+                'input[name="cf-turnstile-response"]',
+              ),
+            ).some((input) => !input.value.trim());
+            const bodyText = (document.body?.innerText || "").slice(0, 2000);
+            if (
+              isVisible(turnstile) ||
+              unresolvedTurnstile ||
+              Boolean(captchaEl) ||
+              /\b(verify you are human|quick check that you are a person|complete the security check)\b/i.test(
+                bodyText,
+              )
+            ) {
+              return "captcha";
+            }
+            const hasWr = Array.from(
+              document.querySelectorAll(wrSelector),
+            ).some((el) => isVisible(el));
+            if (hasWr) return "queue";
+            const hasSeats = Array.from(
+              document.querySelectorAll(seatSelector),
+            ).some((el) => isVisible(el));
+            if (hasSeats) return "seats";
+            if (
+              hasQueueStorage() ||
+              /\b(you are (?:now )?in (?:the )?(?:virtual )?(?:queue|line|waiting room)|waiting room|virtual queue|time until the sale opens|checking admission|entering (?:the )?queue|holding your place)\b/i.test(
+                bodyText,
+              )
+            ) {
+              return "queue";
+            }
+            return undefined;
+          };
+
+          const immediate = check();
+          if (immediate) {
+            resolve(immediate);
+            return;
+          }
+
+          let done = false;
+          const finish = (
+            outcome: "seats" | "queue" | "captcha" | "timeout",
+          ) => {
+            if (done) return;
+            done = true;
+            observer.disconnect();
+            clearTimeout(timer);
+            clearInterval(storagePoll);
+            resolve(outcome);
+          };
+
+          const observer = new MutationObserver(() => {
+            const found = check();
+            if (found) finish(found);
+          });
+          observer.observe(document.documentElement, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+          });
+          // Light 150ms fallback inside the page catches sessionStorage-only writes without DOM mutation.
+          const storagePoll = window.setInterval(() => {
+            const found = check();
+            if (found) finish(found);
+          }, 150);
+          const timer = window.setTimeout(() => finish("timeout"), maxMs);
+        }),
+      {
+        seatSelector: SEAT_DOM_SELECTOR,
+        wrSelector: WAITING_ROOM_SELECTOR,
+        maxMs: timeoutMs,
+      },
+    )
+    .catch((error): SettleOutcome => {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (
+        /Execution context was destroyed|Cannot find context|Frame was detached|navigation/i.test(
+          msg,
+        )
+      ) {
+        return "navigated";
+      }
+      return "timeout";
+    });
+
+  return new Promise<SettleOutcome>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    evalPromise.then(
+      (res) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(res);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+type QueueSliceEvent =
+  | "admitted"
+  | "captcha"
+  | "status"
+  | "exited"
+  | "navigated"
+  | "tick";
+
+/**
+ * In-page MutationObserver slice for zero-refresh queue waiting.
+ * Resolves in <1-3ms the exact moment seats mount & waiting-room unmounts,
+ * Turnstile appears, or queue position text updates; cycles on sliceMs purely
+ * to check AbortSignal and emit periodic liveness.
+ */
+async function observeQueueMutationSlice(
+  page: Page,
+  sliceMs: number,
+  lastStatusFingerprint: string,
+  signal: AbortSignal,
+): Promise<QueueSliceEvent> {
+  if (page.isClosed()) return "exited";
+  signal.throwIfAborted();
+  const evalPromise = page
+    .evaluate(
+      ({ seatSelector, wrSelector, maxMs, prevStatus }) =>
+        new Promise<QueueSliceEvent>((resolve) => {
+          const isVisible = (el: Element | null): boolean => {
+            if (!el || !(el instanceof HTMLElement)) return false;
+            const style = window.getComputedStyle(el);
+            if (
+              style.display === "none" ||
+              style.visibility === "hidden" ||
+              Number(style.opacity) === 0
+            ) {
+              return false;
+            }
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          };
+          const textOf = (selector: string): string => {
+            const el = document.querySelector(selector);
+            if (!el || !isVisible(el)) return "";
+            return (el.textContent || "").replace(/\s+/g, " ").trim();
+          };
+          const inspect = (): QueueSliceEvent | undefined => {
+            const turnstile = document.querySelector(
+              '[data-testid="waiting-room-turnstile"]',
+            );
+            const captchaEl = Array.from(
+              document.querySelectorAll(
+                'iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], [data-sitekey], [aria-label*="Quick check that you are a person" i]',
+              ),
+            ).find((el) => isVisible(el));
+            const unresolvedTurnstile = Array.from(
+              document.querySelectorAll<HTMLInputElement>(
+                'input[name="cf-turnstile-response"]',
+              ),
+            ).some((input) => !input.value.trim());
+            const bodyText = (document.body?.innerText || "").slice(0, 2000);
+            if (
+              isVisible(turnstile) ||
+              unresolvedTurnstile ||
+              Boolean(captchaEl) ||
+              /\b(verify you are human|quick check that you are a person|complete the security check)\b/i.test(
+                bodyText,
+              )
+            ) {
+              return "captcha";
+            }
+
+            const hasWr = Array.from(
+              document.querySelectorAll(wrSelector),
+            ).some((el) => isVisible(el));
+            const hasSeats = Array.from(
+              document.querySelectorAll(seatSelector),
+            ).some((el) => isVisible(el));
+
+            if (hasSeats && !hasWr) {
+              return "admitted";
+            }
+
+            if (hasWr) {
+              const fp = [
+                textOf('[data-testid="waiting-room-position"]'),
+                textOf('[data-testid="waiting-room-countdown"]'),
+                textOf('[data-testid="waiting-room-opens-at"]'),
+                textOf('[data-testid="waiting-room-notice"]'),
+              ].join("|");
+              if (fp && fp !== prevStatus) {
+                return "status";
+              }
+              return undefined;
+            }
+
+            // No waiting-room testid and no seats yet: check URL/text/sessionStorage.
+            const urlQueue =
+              /(?:^|\/)(?:queue|waiting-?room|wait-?room|virtual-?queue|lineup|lobby)(?:\/|\?|$)/i.test(
+                window.location.pathname,
+              ) ||
+              /(?:^|\.)queue-it\.net$|^(?:queue|waitingroom|waitroom)\./i.test(
+                window.location.hostname,
+              );
+            const textQueue =
+              /\b(you are (?:now )?in (?:the )?(?:virtual )?(?:queue|line|waiting room)|waiting room|virtual queue|queue position|estimated wait|time until the sale opens|checking admission|holding your place)\b/i.test(
+                bodyText,
+              );
+            let storageQueue = false;
+            try {
+              for (let i = 0; i < window.sessionStorage.length; i++) {
+                const k = window.sessionStorage.key(i);
+                if (k && /queue|waiting.?room|admission/i.test(k)) {
+                  const v = window.sessionStorage.getItem(k);
+                  if (v && v.trim().length > 0) {
+                    storageQueue = true;
+                    break;
+                  }
+                }
+              }
+            } catch {
+              /* ignore */
+            }
+            if (!urlQueue && !textQueue && !storageQueue) {
+              return "exited";
+            }
+            return undefined;
+          };
+
+          const immediate = inspect();
+          if (immediate) {
+            resolve(immediate);
+            return;
+          }
+
+          let done = false;
+          const finish = (ev: QueueSliceEvent) => {
+            if (done) return;
+            done = true;
+            observer.disconnect();
+            clearTimeout(timer);
+            resolve(ev);
+          };
+
+          const observer = new MutationObserver(() => {
+            const ev = inspect();
+            if (ev) finish(ev);
+          });
+          observer.observe(document.documentElement, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+          });
+          const timer = window.setTimeout(() => finish("tick"), maxMs);
+        }),
+      {
+        seatSelector: SEAT_DOM_SELECTOR,
+        wrSelector: WAITING_ROOM_SELECTOR,
+        maxMs: sliceMs,
+        prevStatus: lastStatusFingerprint,
+      },
+    )
+    .catch((error): QueueSliceEvent => {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (
+        /Execution context was destroyed|Cannot find context|Frame was detached|navigation/i.test(
+          msg,
+        )
+      ) {
+        return "navigated";
+      }
+      return "tick";
+    });
+
+  return new Promise<QueueSliceEvent>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    evalPromise.then(
+      (res) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(res);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 
 const SEAT_CONFLICT_PATTERN =
   /\b(seat.*(booked|taken|unavailable|reserved|locked|sold)|already\s+(booked|taken|reserved|sold)|no longer available|selection\s+(expired|failed))\b/i;
@@ -235,8 +949,12 @@ export class BrowserDriver implements BrowserPort {
   private statusListeners = new Set<() => void>();
   private attachedPages = new WeakSet<Page>();
   private attachedContexts = new WeakSet<BrowserContext>();
+  private queuedPages = new WeakSet<Page>();
+  private queueAdmittedPages = new WeakSet<Page>();
   private connectionUnsubscribe?: () => void;
   private connectionConnectUnsubscribe?: () => void;
+  private readonly queueWaitTimeoutMs: number;
+  private readonly queuePollIntervalMs: number;
 
   constructor(
     private profilePath: string,
@@ -244,8 +962,12 @@ export class BrowserDriver implements BrowserPort {
     private options: {
       connection?: BrowserConnection;
       credentials?: CredentialStore;
+      queueWaitTimeoutMs?: number;
+      queuePollIntervalMs?: number;
     } = {},
   ) {
+    this.queueWaitTimeoutMs = options.queueWaitTimeoutMs ?? 60 * 60_000;
+    this.queuePollIntervalMs = options.queuePollIntervalMs ?? 300;
     this.attachConnectionListeners();
   }
 
@@ -577,18 +1299,23 @@ export class BrowserDriver implements BrowserPort {
     targetUrl: string,
     input: TaskInput,
     signal: AbortSignal,
+    options?: RefreshPageOptions,
   ): Promise<PageRefreshResult> {
     signal.throwIfAborted();
     const active = this.refreshInFlight.get(taskId);
     if (active && !active.signal.aborted && active.url === targetUrl) {
       return active.promise;
     }
-    const run = this.performRefreshPage(taskId, targetUrl, input, signal).finally(
-      () => {
-        if (this.refreshInFlight.get(taskId)?.promise === run)
-          this.refreshInFlight.delete(taskId);
-      },
-    );
+    const run = this.performRefreshPage(
+      taskId,
+      targetUrl,
+      input,
+      signal,
+      options,
+    ).finally(() => {
+      if (this.refreshInFlight.get(taskId)?.promise === run)
+        this.refreshInFlight.delete(taskId);
+    });
     this.refreshInFlight.set(taskId, { promise: run, url: targetUrl, signal });
     return run;
   }
@@ -598,6 +1325,7 @@ export class BrowserDriver implements BrowserPort {
     targetUrl: string,
     input: TaskInput,
     signal: AbortSignal,
+    options?: RefreshPageOptions,
   ): Promise<PageRefreshResult> {
     const started = Date.now();
     const url = allowedBookingUrlForSource(targetUrl, input.source);
@@ -632,6 +1360,7 @@ export class BrowserDriver implements BrowserPort {
       };
     }
 
+    let createdNewPage = false;
     if (!page || page.isClosed()) {
       const created = await context.newPage();
       if (signal.aborted) {
@@ -639,6 +1368,7 @@ export class BrowserDriver implements BrowserPort {
         signal.throwIfAborted();
       }
       page = created;
+      createdNewPage = true;
       this.preparePage(page);
       this.watchPages.set(taskId, page);
       if (showKey && !this.pages.has(showKey)) this.pages.set(showKey, page);
@@ -650,45 +1380,209 @@ export class BrowserDriver implements BrowserPort {
 
     try {
       signal.throwIfAborted();
-      const response = sameTargetPage(page.url(), url)
-        ? await page.reload({ waitUntil: "domcontentloaded", timeout: 8000 })
-        : await page.goto(url, { waitUntil: "domcontentloaded", timeout: 10_000 });
-      signal.throwIfAborted();
+      const wasInQueue = this.queuedPages.has(page);
+      const previousUrl = page.url();
+      let skipNavigation = wasInQueue;
 
-      if (response && response.status() >= 500) {
-        return {
-          refreshedAt: new Date().toISOString(),
-          latencyMs: Date.now() - started,
-          url: page.url(),
-          pageReady: false,
-          dropDetected: false,
-          availableSeatCount: 0,
-          availableTargetSeats: [],
-          warning: `Cineplex page returned HTTP ${response.status()}. Retrying on next tick.`,
-        };
+      // ZERO-REFRESH QUEUE GUARD: inspect an existing tab BEFORE ever calling reload() or goto().
+      // Reloading Star Cineplex's TenantWaitingRoom triggers POST /queue/<id>/leave and bumps queue number.
+      if (!createdNewPage) {
+        let preCheck = await detectWaitingRoom(page, wasInQueue);
+        signal.throwIfAborted();
+        if (preCheck.isCaptcha) {
+          return {
+            refreshedAt: new Date().toISOString(),
+            latencyMs: Date.now() - started,
+            url: page.url(),
+            pageReady: false,
+            dropDetected: false,
+            reloaded: false,
+            availableSeatCount: 0,
+            availableTargetSeats: [],
+            requiresUserAttention: true,
+            warning:
+              "Complete the cinema verification challenge in your browser without refreshing your queue tab to resume.",
+          };
+        }
+        if (preCheck.inQueue) {
+          this.queuedPages.add(page);
+          // Optional fast in-page MutationObserver slice when called from runner's queue fast-path:
+          // reacts in <1-3ms the exact microsecond seats mount and waiting-room unmounts!
+          const sliceMs = options?.queueWaitSliceMs ?? 0;
+          if (sliceMs > 0) {
+            const ev = await observeQueueMutationSlice(
+              page,
+              sliceMs,
+              preCheck.queueStatus || "",
+              signal,
+            );
+            signal.throwIfAborted();
+            if (ev === "admitted" || ev === "exited" || ev === "navigated" || ev === "captcha") {
+              preCheck = await detectWaitingRoom(page, true);
+              signal.throwIfAborted();
+              if (preCheck.isCaptcha) {
+                return {
+                  refreshedAt: new Date().toISOString(),
+                  latencyMs: Date.now() - started,
+                  url: page.url(),
+                  pageReady: false,
+                  dropDetected: false,
+                  reloaded: false,
+                  availableSeatCount: 0,
+                  availableTargetSeats: [],
+                  requiresUserAttention: true,
+                  warning:
+                    "Complete the cinema verification challenge in your browser without refreshing your queue tab to resume.",
+                };
+              }
+            } else if (ev === "status") {
+              preCheck = await detectWaitingRoom(page, true);
+              signal.throwIfAborted();
+            }
+          }
+          if (preCheck.inQueue) {
+            return {
+              refreshedAt: new Date().toISOString(),
+              latencyMs: Date.now() - started,
+              url: page.url(),
+              pageReady: false,
+              dropDetected: false,
+              inQueue: true,
+              queueStatus: preCheck.queueStatus,
+              reloaded: false,
+              availableSeatCount: 0,
+              availableTargetSeats: [],
+            };
+          }
+          // Admitted during the observer slice -> fall straight through with ZERO reload!
+          skipNavigation = true;
+        }
       }
 
-      await dismissFloatingBanners(page);
-      signal.throwIfAborted();
+      const didInitialLoad =
+        !skipNavigation && (createdNewPage || !sameTargetPage(previousUrl, url));
 
-      const body = await page
-        .locator("body")
-        .innerText({ timeout: 2000 })
-        .catch(() => "");
-      if (/verify you are human/i.test(body)) {
+      if (!skipNavigation && !this.queuedPages.has(page)) {
+        const response = sameTargetPage(page.url(), url)
+          ? await page.reload({ waitUntil: "domcontentloaded", timeout: 8000 })
+          : await page.goto(url, { waitUntil: "domcontentloaded", timeout: 10_000 });
+        signal.throwIfAborted();
+
+        if (response && response.status() >= 500) {
+          return {
+            refreshedAt: new Date().toISOString(),
+            latencyMs: Date.now() - started,
+            url: page.url(),
+            pageReady: false,
+            dropDetected: false,
+            reloaded: true,
+            availableSeatCount: 0,
+            availableTargetSeats: [],
+            warning: `Cineplex page returned HTTP ${response.status()}. Retrying on next tick.`,
+          };
+        }
+      }
+
+      let queueCheck = await detectWaitingRoom(page, wasInQueue);
+      signal.throwIfAborted();
+      if (queueCheck.isCaptcha) {
         return {
           refreshedAt: new Date().toISOString(),
           latencyMs: Date.now() - started,
           url: page.url(),
           pageReady: false,
           dropDetected: false,
+          reloaded: !skipNavigation,
           availableSeatCount: 0,
           availableTargetSeats: [],
           requiresUserAttention: true,
           warning:
-            "Complete the cinema verification challenge in your browser to resume live page monitoring.",
+            "Complete the cinema verification challenge in your browser without refreshing your queue tab to resume.",
         };
       }
+      if (queueCheck.inQueue) {
+        this.queuedPages.add(page);
+        return {
+          refreshedAt: new Date().toISOString(),
+          latencyMs: Date.now() - started,
+          url: page.url(),
+          pageReady: false,
+          dropDetected: false,
+          inQueue: true,
+          queueStatus: queueCheck.queueStatus,
+          reloaded: !skipNavigation,
+          availableSeatCount: 0,
+          availableTargetSeats: [],
+        };
+      }
+
+      // Close the async /api/queue/<id>/active race: on initial page load (up to 3000ms) or
+      // right after queue admission (up to 2000ms), use an in-page MutationObserver that resolves
+      // in <1-3ms as soon as seats, TenantWaitingRoom, queue sessionStorage, or Turnstile appear.
+      let liveSeats = await page.evaluate(readLiveSeats).catch(() => []);
+      if (!liveSeats.length) {
+        const isLocalSandbox =
+          input.source === "sandbox" || isSandboxBookingUrl(url);
+        const settleTimeoutMs = isLocalSandbox
+          ? skipNavigation
+            ? 300
+            : 0
+          : didInitialLoad
+            ? 3000
+            : skipNavigation
+              ? 2000
+              : 150;
+        const settled =
+          settleTimeoutMs > 0
+            ? await observeInitialPageSettle(page, settleTimeoutMs, signal)
+            : "timeout";
+        signal.throwIfAborted();
+        if (settled === "captcha" || settled === "queue" || settled === "navigated") {
+          queueCheck = await detectWaitingRoom(page, wasInQueue);
+          signal.throwIfAborted();
+          if (queueCheck.isCaptcha) {
+            return {
+              refreshedAt: new Date().toISOString(),
+              latencyMs: Date.now() - started,
+              url: page.url(),
+              pageReady: false,
+              dropDetected: false,
+              reloaded: !skipNavigation,
+              availableSeatCount: 0,
+              availableTargetSeats: [],
+              requiresUserAttention: true,
+              warning:
+                "Complete the cinema verification challenge in your browser without refreshing your queue tab to resume.",
+            };
+          }
+          if (queueCheck.inQueue) {
+            this.queuedPages.add(page);
+            return {
+              refreshedAt: new Date().toISOString(),
+              latencyMs: Date.now() - started,
+              url: page.url(),
+              pageReady: false,
+              dropDetected: false,
+              inQueue: true,
+              queueStatus: queueCheck.queueStatus,
+              reloaded: !skipNavigation,
+              availableSeatCount: 0,
+              availableTargetSeats: [],
+            };
+          }
+        }
+        if (settled === "seats" || settled === "navigated") {
+          liveSeats = await page.evaluate(readLiveSeats).catch(() => []);
+        }
+      }
+
+      if (wasInQueue && (liveSeats.length > 0 || !queueCheck.inQueue)) {
+        this.queuedPages.delete(page);
+        this.queueAdmittedPages.add(page);
+      }
+
+      await dismissFloatingBanners(page);
+      signal.throwIfAborted();
 
       if (input.source !== "sandbox") {
         const attempt = this.watchLoginAttempts.get(taskId) || {
@@ -708,6 +1602,7 @@ export class BrowserDriver implements BrowserPort {
             url: page.url(),
             pageReady: false,
             dropDetected: false,
+            reloaded: !skipNavigation,
             availableSeatCount: 0,
             availableTargetSeats: [],
             requiresUserAttention: true,
@@ -716,19 +1611,8 @@ export class BrowserDriver implements BrowserPort {
         }
       }
 
-      // Brief bounded hydration check (stays well under 1s cadence).
-      let liveSeats = await page.evaluate(readLiveSeats).catch(() => []);
       if (!liveSeats.length) {
-        const seatAppeared = await page
-          .locator(SEAT_DOM_SELECTOR)
-          .first()
-          .waitFor({ state: "visible", timeout: 350 })
-          .then(() => true)
-          .catch(() => false);
-        signal.throwIfAborted();
-        if (seatAppeared) {
-          liveSeats = await page.evaluate(readLiveSeats).catch(() => []);
-        }
+        liveSeats = await page.evaluate(readLiveSeats).catch(() => []);
       }
 
       const available = liveSeats.filter((s) => s.status === "available");
@@ -796,6 +1680,8 @@ export class BrowserDriver implements BrowserPort {
         url: page.url(),
         pageReady: true,
         dropDetected,
+        inQueue: false,
+        reloaded: !skipNavigation,
         availableSeatCount: available.length,
         availableTargetSeats,
       };
@@ -823,16 +1709,19 @@ export class BrowserDriver implements BrowserPort {
     show: Showtime,
     input: TaskInput,
     signal: AbortSignal,
+    options?: ReserveOptions,
   ): Promise<BrowserHandoff> {
     signal.throwIfAborted();
-    // Phase 1 (parallel across missions): open/reuse this mission's own tab, navigate, and
-    // wait for initial DOM load/hydration OUTSIDE the global booking lock so concurrent
-    // missions don't sit idle waiting behind another mission's page.goto() or hydration wait.
+    // Phase 1 (parallel across missions): open/reuse this mission's own tab, navigate,
+    // wait passively through any virtual queue without refreshing, and wait for initial
+    // DOM hydration OUTSIDE the global booking lock so concurrent missions can sit in
+    // their own queue tabs in parallel without blocking each other.
     const prepared = await this.prepareReservationPage(
       taskId,
       show,
       input,
       signal,
+      options,
     );
     if (prepared.earlyHandoff) {
       return prepared.earlyHandoff;
@@ -871,6 +1760,7 @@ export class BrowserDriver implements BrowserPort {
           input,
           signal,
           prepared.page,
+          Boolean(prepared.queueAdmitted),
         ).finally(() => {
           releaseQueue();
         }),
@@ -881,12 +1771,162 @@ export class BrowserDriver implements BrowserPort {
     );
   }
 
+  private async waitThroughQueue(
+    page: Page,
+    fallbackUrl: string,
+    signal: AbortSignal,
+    onQueueState?: (state: QueueStateUpdate) => void,
+  ): Promise<{
+    page?: Page;
+    queueAdmitted?: boolean;
+    earlyHandoff?: BrowserHandoff;
+  }> {
+    this.queuedPages.add(page);
+    const started = Date.now();
+    let lastStatus: string | undefined;
+
+    while (!signal.aborted) {
+      if (page.isClosed()) {
+        this.queuedPages.delete(page);
+        onQueueState?.({ inQueue: false, url: fallbackUrl });
+        return {
+          earlyHandoff: {
+            status: "awaiting_user",
+            message:
+              "The cinema queue tab was closed before admission. Retry selection when ready.",
+            url: fallbackUrl,
+            selectedSeats: [],
+            retryable: true,
+            reason: "seat_map_not_ready",
+          },
+        };
+      }
+
+      const state = await detectWaitingRoom(page, true);
+      signal.throwIfAborted();
+
+      if (state.isCaptcha) {
+        this.queuedPages.delete(page);
+        onQueueState?.({ inQueue: false, url: page.url() });
+        await this.raiseWindow(page);
+        return {
+          earlyHandoff: {
+            status: "awaiting_user",
+            message:
+              "Complete the cinema verification challenge (Turnstile/CAPTCHA) in your browser without refreshing your queue tab, then retry.",
+            url: page.url(),
+            selectedSeats: [],
+            reason: "captcha_required",
+          },
+        };
+      }
+
+      if (state.inQueue) {
+        const nextStatus =
+          state.queueStatus ||
+          lastStatus ||
+          "In Cineplex virtual queue (holding place without refreshing)";
+        if (nextStatus !== lastStatus) {
+          lastStatus = nextStatus;
+          onQueueState?.({
+            inQueue: true,
+            queueStatus: nextStatus,
+            url: page.url(),
+          });
+        }
+        const elapsed = Date.now() - started;
+        if (elapsed >= this.queueWaitTimeoutMs) {
+          return {
+            earlyHandoff: {
+              status: "awaiting_user",
+              message:
+                "Still waiting in the Cineplex virtual queue. Leave the browser tab open without refreshing and click Select seats once admitted.",
+              url: page.url(),
+              selectedSeats: [],
+              reason: "seat_map_not_ready",
+            },
+          };
+        }
+        // In-page MutationObserver resolves in <1-3ms the exact instant seats mount &
+        // waiting-room unmounts (or Turnstile/position updates); cycles every <=1000ms
+        // purely for AbortSignal/timeout housekeeping (zero reloads!).
+        const sliceMs = Math.min(
+          1000,
+          Math.max(50, this.queueWaitTimeoutMs - elapsed),
+        );
+        const ev = await observeQueueMutationSlice(
+          page,
+          sliceMs,
+          nextStatus,
+          signal,
+        );
+        signal.throwIfAborted();
+        if (ev === "admitted") {
+          this.queuedPages.delete(page);
+          this.queueAdmittedPages.add(page);
+          onQueueState?.({ inQueue: false, url: page.url() });
+          return { page, queueAdmitted: true };
+        }
+        if (ev === "navigated") {
+          await page
+            .waitForLoadState("domcontentloaded", { timeout: 5000 })
+            .catch(() => {});
+          signal.throwIfAborted();
+        }
+        continue;
+      }
+
+      // Queue exited / forwarded to seat map -> wait briefly for SPA seat hydration with ZERO reload!
+      const alreadySeats = (await page.evaluate(readLiveSeats).catch(() => []))
+        .length;
+      if (!alreadySeats) {
+        await observeInitialPageSettle(page, 3000, signal);
+        signal.throwIfAborted();
+      }
+
+      const settled = await detectWaitingRoom(page, true);
+      signal.throwIfAborted();
+      if (settled.isCaptcha) {
+        this.queuedPages.delete(page);
+        onQueueState?.({ inQueue: false, url: page.url() });
+        await this.raiseWindow(page);
+        return {
+          earlyHandoff: {
+            status: "awaiting_user",
+            message:
+              "Complete the cinema verification challenge (Turnstile/CAPTCHA) in your browser without refreshing your queue tab, then retry.",
+            url: page.url(),
+            selectedSeats: [],
+            reason: "captcha_required",
+          },
+        };
+      }
+      if (settled.inQueue) {
+        // Multi-stage queue hop (e.g. holding room -> live queue) -> keep holding passively!
+        continue;
+      }
+
+      this.queuedPages.delete(page);
+      this.queueAdmittedPages.add(page);
+      onQueueState?.({ inQueue: false, url: page.url() });
+      return { page, queueAdmitted: true };
+    }
+
+    signal.throwIfAborted();
+    return { page, queueAdmitted: true };
+  }
+
   private async prepareReservationPage(
     taskId: string,
     show: Showtime,
     input: TaskInput,
     signal: AbortSignal,
-  ): Promise<{ page?: Page; earlyHandoff?: BrowserHandoff }> {
+    options?: ReserveOptions,
+  ): Promise<{
+    page?: Page;
+    queueAdmitted?: boolean;
+    earlyHandoff?: BrowserHandoff;
+  }> {
     signal.throwIfAborted();
     const targetSeats = normalizeTargetSeats(input);
     const exactOnly = input.exactSeatsOnly === true;
@@ -911,7 +1951,8 @@ export class BrowserDriver implements BrowserPort {
       return { page };
     }
 
-    // Reuse this mission's own pre-warmed watch tab if it is pointing at this show and not owned elsewhere.
+    // Reuse this mission's own pre-warmed or queued watch tab if not owned elsewhere.
+    let createdNewPage = false;
     const watch = this.watchPages.get(taskId);
     if (!page || page.isClosed() || this.isPageOwnedByOtherTask(page, taskId)) {
       if (
@@ -919,17 +1960,21 @@ export class BrowserDriver implements BrowserPort {
         !watch.isClosed() &&
         !this.isPageOwnedByOtherTask(watch, taskId) &&
         !isCheckoutOrPaymentUrl(watch.url()) &&
-        watch.url().includes(`/shows/${show.id}/seats`)
+        (watch.url().includes(`/shows/${show.id}/seats`) ||
+          sameTargetPage(watch.url(), url) ||
+          this.queuedPages.has(watch) ||
+          this.queueAdmittedPages.has(watch))
       ) {
         page = watch;
         this.pages.set(key, page);
       } else {
         const created = await context.newPage();
         if (signal.aborted) {
-          await created.close().catch(() => {});
+          await this.safeClosePage(created);
           signal.throwIfAborted();
         }
         page = created;
+        createdNewPage = true;
         this.pages.set(key, page);
       }
     }
@@ -937,9 +1982,46 @@ export class BrowserDriver implements BrowserPort {
     this.preparePage(page);
 
     signal.throwIfAborted();
-    if (!page.url().includes(`/shows/${show.id}/seats`)) {
+
+    // ZERO-REFRESH QUEUE GUARD: if reusing an existing tab that is in a virtual queue
+    // or was just admitted from a virtual queue, NEVER call page.goto() or page.reload()!
+    if (!createdNewPage) {
+      const existingQueue = await detectWaitingRoom(
+        page,
+        this.queuedPages.has(page),
+      );
+      signal.throwIfAborted();
+      if (existingQueue.isCaptcha) {
+        await this.raiseWindow(page);
+        return {
+          earlyHandoff: {
+            status: "awaiting_user",
+            message:
+              "Complete the cinema verification challenge (Turnstile/CAPTCHA) in your browser without refreshing your queue tab, then retry.",
+            url: page.url(),
+            selectedSeats: [],
+            reason: "captcha_required",
+          },
+        };
+      }
+      if (existingQueue.inQueue) {
+        return this.waitThroughQueue(page, url, signal, options?.onQueueState);
+      }
+    }
+
+    const wasAdmittedFromQueue = this.queueAdmittedPages.has(page);
+    const isQueuedPage = this.queuedPages.has(page);
+    const onTargetShow =
+      page.url().includes(`/shows/${show.id}/seats`) ||
+      sameTargetPage(page.url(), url);
+
+    if (isQueuedPage) {
+      return this.waitThroughQueue(page, url, signal, options?.onQueueState);
+    }
+
+    if (!onTargetShow && !wasAdmittedFromQueue) {
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
-    } else {
+    } else if (!wasAdmittedFromQueue) {
       let seatsVisible = await page
         .locator(SEAT_DOM_SELECTOR)
         .first()
@@ -950,13 +2032,16 @@ export class BrowserDriver implements BrowserPort {
           (await page.evaluate(readLiveSeats).catch(() => [])).length > 0;
       }
       const loginVisible = await page
-        .locator(
-          'input[type="password"], input[autocomplete="one-time-code"], input[name*="otp" i], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], [data-sitekey]',
-        )
+        .locator(CHALLENGE_OR_LOGIN_SELECTOR)
         .first()
         .isVisible()
         .catch(() => false);
-      let needsReload = !seatsVisible && !loginVisible;
+      const waitingRoomVisible = await page
+        .locator(WAITING_ROOM_SELECTOR)
+        .first()
+        .isVisible()
+        .catch(() => false);
+      let needsReload = !seatsVisible && !loginVisible && !waitingRoomVisible;
       if (!needsReload && isWatchPage && seatsVisible) {
         // Reload once if the warmed tab still holds a pre-reopen DOM without available target/required seats.
         const cachedSeats = await page.evaluate(readLiveSeats).catch(() => []);
@@ -1019,7 +2104,27 @@ export class BrowserDriver implements BrowserPort {
     }
     signal.throwIfAborted();
 
-    // Opportunistically wait for either seats or a login/challenge prompt in parallel before entering the lock.
+    // Check immediately if navigation landed in a virtual queue or CAPTCHA before waiting for seats.
+    let postNavQueue = await detectWaitingRoom(page, this.queuedPages.has(page));
+    signal.throwIfAborted();
+    if (postNavQueue.isCaptcha) {
+      await this.raiseWindow(page);
+      return {
+        earlyHandoff: {
+          status: "awaiting_user",
+          message:
+            "Complete the cinema verification challenge (Turnstile/CAPTCHA) in your browser without refreshing your queue tab, then retry.",
+          url: page.url(),
+          selectedSeats: [],
+          reason: "captcha_required",
+        },
+      };
+    }
+    if (postNavQueue.inQueue) {
+      return this.waitThroughQueue(page, url, signal, options?.onQueueState);
+    }
+
+    // Opportunistically wait in parallel for seats, async TenantWaitingRoom mount, or login/challenge prompt.
     const alreadySeats = (await page.evaluate(readLiveSeats).catch(() => []))
       .length;
     if (!alreadySeats) {
@@ -1033,16 +2138,44 @@ export class BrowserDriver implements BrowserPort {
           })
           .catch(() => {}),
         page
-          .locator(
-            'input[type="password"], input[autocomplete="one-time-code"], input[name*="otp" i], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], [data-sitekey]',
-          )
+          .locator(WAITING_ROOM_SELECTOR)
+          .first()
+          .waitFor({
+            state: "visible",
+            timeout: input.mode === "monitor" ? 2500 : 4000,
+          })
+          .catch(() => {}),
+        page
+          .locator(CHALLENGE_OR_LOGIN_SELECTOR)
           .first()
           .waitFor({ state: "visible", timeout: 2500 })
           .catch(() => {}),
       ]);
       signal.throwIfAborted();
+
+      postNavQueue = await detectWaitingRoom(page, this.queuedPages.has(page));
+      signal.throwIfAborted();
+      if (postNavQueue.isCaptcha) {
+        await this.raiseWindow(page);
+        return {
+          earlyHandoff: {
+            status: "awaiting_user",
+            message:
+              "Complete the cinema verification challenge (Turnstile/CAPTCHA) in your browser without refreshing your queue tab, then retry.",
+            url: page.url(),
+            selectedSeats: [],
+            reason: "captcha_required",
+          },
+        };
+      }
+      if (postNavQueue.inQueue) {
+        return this.waitThroughQueue(page, url, signal, options?.onQueueState);
+      }
     }
-    return { page };
+    if (wasAdmittedFromQueue) {
+      this.queueAdmittedPages.delete(page);
+    }
+    return { page, queueAdmitted: wasAdmittedFromQueue };
   }
 
   private async performReservation(
@@ -1051,6 +2184,7 @@ export class BrowserDriver implements BrowserPort {
     input: TaskInput,
     signal: AbortSignal,
     preparedPage?: Page,
+    queueAdmitted = false,
   ): Promise<BrowserHandoff> {
     signal.throwIfAborted();
     const targetSeats = normalizeTargetSeats(input);
@@ -1141,11 +2275,19 @@ export class BrowserDriver implements BrowserPort {
       };
     };
 
+    const phase2Check = await detectWaitingRoom(page, false);
+    if (phase2Check.isCaptcha)
+      return userHandoff(
+        "The cinema needs your attention. Complete login or the on-screen verification step without refreshing, then retry selection here.",
+        [],
+        { reason: "captcha_required" },
+      );
+
     const body = await page
       .locator("body")
       .innerText({ timeout: 5000 })
       .catch(() => "");
-    if (/verify you are human/i.test(body))
+    if (CAPTCHA_TEXT_PATTERN.test(body))
       return userHandoff(
         "The cinema needs your attention. Complete login or the on-screen step, then retry selection here.",
         [],
@@ -1213,42 +2355,49 @@ export class BrowserDriver implements BrowserPort {
         liveSeats.some((seat) => input.allowedRows.includes(seat.row))
       );
     };
-    const hydrationDeadline = Date.now() + 3000;
-    const missingRowDeadline = Date.now() + 1500;
-    let stableReads = 0;
-    let previousCount = liveSeats.length;
-    let previousAvailable = liveSeats.filter(
-      (s) => s.status === "available",
-    ).length;
+    const skipHydrationSleep =
+      (queueAdmitted || this.queueAdmittedPages.has(page)) &&
+      liveSeats.length > 0 &&
+      rowsReady();
 
-    while (Date.now() < hydrationDeadline) {
-      const ready = rowsReady();
-      if (ready && liveSeats.length > 0 && stableReads >= 1) {
-        break;
-      }
-      if (
-        !ready &&
-        liveSeats.length > 0 &&
-        stableReads >= 2 &&
-        Date.now() >= missingRowDeadline
-      ) {
-        break;
-      }
-      await abortableDelay(150, signal);
-      liveSeats = await page.evaluate(readLiveSeats).catch(() => []);
-      const currentAvailable = liveSeats.filter(
+    if (!skipHydrationSleep) {
+      const hydrationDeadline = Date.now() + 3000;
+      const missingRowDeadline = Date.now() + 1500;
+      let stableReads = 0;
+      let previousCount = liveSeats.length;
+      let previousAvailable = liveSeats.filter(
         (s) => s.status === "available",
       ).length;
-      if (
-        liveSeats.length > 0 &&
-        liveSeats.length === previousCount &&
-        currentAvailable === previousAvailable
-      ) {
-        stableReads++;
-      } else {
-        stableReads = 0;
-        previousCount = liveSeats.length;
-        previousAvailable = currentAvailable;
+
+      while (Date.now() < hydrationDeadline) {
+        const ready = rowsReady();
+        if (ready && liveSeats.length > 0 && stableReads >= 1) {
+          break;
+        }
+        if (
+          !ready &&
+          liveSeats.length > 0 &&
+          stableReads >= 2 &&
+          Date.now() >= missingRowDeadline
+        ) {
+          break;
+        }
+        await abortableDelay(150, signal);
+        liveSeats = await page.evaluate(readLiveSeats).catch(() => []);
+        const currentAvailable = liveSeats.filter(
+          (s) => s.status === "available",
+        ).length;
+        if (
+          liveSeats.length > 0 &&
+          liveSeats.length === previousCount &&
+          currentAvailable === previousAvailable
+        ) {
+          stableReads++;
+        } else {
+          stableReads = 0;
+          previousCount = liveSeats.length;
+          previousAvailable = currentAvailable;
+        }
       }
     }
     signal.throwIfAborted();
@@ -1930,14 +3079,277 @@ async function dispatchElementClick(
     .catch(() => {});
 }
 
+async function inspectTaggedSeat(
+  page: Page,
+  token: string,
+): Promise<{ found: boolean; selected: boolean; occupied: boolean }> {
+  return page
+    .evaluate((tok) => {
+      const el = document.querySelector(`[data-ticket-bot-seat="${tok}"]`);
+      if (!el || !el.isConnected) {
+        return { found: false, selected: false, occupied: false };
+      }
+      const stateVal = (
+        el.getAttribute("data-seat-state") ||
+        el.getAttribute("data-seat-status") ||
+        el.getAttribute("data-status") ||
+        ""
+      )
+        .trim()
+        .toLowerCase();
+      const cls =
+        typeof (el as HTMLElement).className === "string"
+          ? (el as HTMLElement).className
+          : "";
+      const hasWord = (words: Set<string>) => {
+        for (const t of cls.trim().split(/\s+/)) {
+          if (!t) continue;
+          const parts = t
+            .replace(/([a-z])([A-Z])/g, "$1-$2")
+            .toLowerCase()
+            .split(/[-_]+/)
+            .filter(Boolean);
+          for (let i = 0; i < parts.length; i++) {
+            if (!words.has(parts[i])) continue;
+            const prev = i > 0 ? parts[i - 1] : "";
+            if (prev === "not" || prev === "non" || prev === "un") continue;
+            return true;
+          }
+        }
+        return false;
+      };
+      const selected =
+        el.getAttribute("aria-selected") === "true" ||
+        el.getAttribute("aria-pressed") === "true" ||
+        el.getAttribute("aria-checked") === "true" ||
+        el.getAttribute("data-selected") === "true" ||
+        stateVal === "selected" ||
+        hasWord(new Set(["selected"]));
+      const unavailableStates = new Set([
+        "occupied",
+        "booked",
+        "sold",
+        "unavailable",
+        "blocked",
+        "reserved",
+        "locked",
+        "taken",
+      ]);
+      const occupied =
+        !selected &&
+        ((el as HTMLButtonElement).disabled === true ||
+          el.getAttribute("aria-disabled") === "true" ||
+          unavailableStates.has(stateVal) ||
+          hasWord(
+            new Set([
+              "occupied",
+              "booked",
+              "sold",
+              "unavailable",
+              "blocked",
+              "reserved",
+              "locked",
+              "taken",
+              "disabled",
+            ]),
+          ));
+      return { found: true, selected, occupied };
+    }, token)
+    .catch(() => ({ found: false, selected: false, occupied: false }));
+}
+
 async function waitForSeatSelectionState(
   page: Page,
   label: string,
   expectedSelected: boolean,
   timeout: number,
   signal: AbortSignal,
+  token?: string,
 ): Promise<{ matched: boolean; seat?: LiveSeat }> {
   const deadline = Date.now() + timeout;
+
+  // Ultra-low-latency path (<1-3ms): observe the clicked seat element directly via an
+  // in-page MutationObserver instead of a 40ms blind polling loop.
+  if (token) {
+    signal.throwIfAborted();
+    const obsPromise = page
+      .evaluate(
+        ({ tok, expected, maxMs }) =>
+          new Promise<"matched" | "occupied" | "detached" | "timeout">(
+            (resolve) => {
+              const unavailableStates = new Set([
+                "occupied",
+                "booked",
+                "sold",
+                "unavailable",
+                "blocked",
+                "reserved",
+                "locked",
+                "taken",
+              ]);
+              const unavailableClassWords = new Set([
+                "occupied",
+                "booked",
+                "sold",
+                "unavailable",
+                "blocked",
+                "reserved",
+                "locked",
+                "taken",
+                "disabled",
+              ]);
+              const selectedClassWords = new Set(["selected"]);
+              const hasWord = (cls: string, words: Set<string>) => {
+                for (const t of cls.trim().split(/\s+/)) {
+                  if (!t) continue;
+                  const parts = t
+                    .replace(/([a-z])([A-Z])/g, "$1-$2")
+                    .toLowerCase()
+                    .split(/[-_]+/)
+                    .filter(Boolean);
+                  for (let i = 0; i < parts.length; i++) {
+                    if (!words.has(parts[i])) continue;
+                    const prev = i > 0 ? parts[i - 1] : "";
+                    if (prev === "not" || prev === "non" || prev === "un")
+                      continue;
+                    return true;
+                  }
+                }
+                return false;
+              };
+              const evaluateEl = (
+                el: Element | null,
+              ): "matched" | "occupied" | "detached" | undefined => {
+                if (!el || !el.isConnected) return "detached";
+                const stateVal = (
+                  el.getAttribute("data-seat-state") ||
+                  el.getAttribute("data-seat-status") ||
+                  el.getAttribute("data-status") ||
+                  ""
+                )
+                  .trim()
+                  .toLowerCase();
+                const cls =
+                  typeof (el as HTMLElement).className === "string"
+                    ? (el as HTMLElement).className
+                    : "";
+                const selected =
+                  el.getAttribute("aria-selected") === "true" ||
+                  el.getAttribute("aria-pressed") === "true" ||
+                  el.getAttribute("aria-checked") === "true" ||
+                  el.getAttribute("data-selected") === "true" ||
+                  stateVal === "selected" ||
+                  hasWord(cls, selectedClassWords);
+                if (selected === expected) return "matched";
+                const occupied =
+                  (el as HTMLButtonElement).disabled === true ||
+                  el.getAttribute("aria-disabled") === "true" ||
+                  unavailableStates.has(stateVal) ||
+                  hasWord(cls, unavailableClassWords);
+                if (expected && occupied) return "occupied";
+                return undefined;
+              };
+
+              const el = document.querySelector(
+                `[data-ticket-bot-seat="${tok}"]`,
+              );
+              const immediate = evaluateEl(el);
+              if (immediate) {
+                resolve(immediate);
+                return;
+              }
+
+              let done = false;
+              const finish = (
+                result: "matched" | "occupied" | "detached" | "timeout",
+              ) => {
+                if (done) return;
+                done = true;
+                elObserver.disconnect();
+                parentObserver?.disconnect();
+                clearTimeout(timer);
+                resolve(result);
+              };
+
+              const elObserver = new MutationObserver(() => {
+                const res = evaluateEl(el);
+                if (res) finish(res);
+              });
+              elObserver.observe(el!, {
+                attributes: true,
+                attributeFilter: [
+                  "aria-selected",
+                  "aria-pressed",
+                  "aria-checked",
+                  "data-seat-state",
+                  "data-seat-status",
+                  "data-status",
+                  "data-selected",
+                  "class",
+                  "aria-disabled",
+                  "disabled",
+                ],
+              });
+
+              let parentObserver: MutationObserver | undefined;
+              if (el!.parentElement) {
+                parentObserver = new MutationObserver(() => {
+                  if (!el!.isConnected) finish("detached");
+                });
+                parentObserver.observe(el!.parentElement, { childList: true });
+              }
+
+              const timer = window.setTimeout(() => finish("timeout"), maxMs);
+            },
+          ),
+        {
+          tok: token,
+          expected: expectedSelected,
+          maxMs: Math.max(50, timeout),
+        },
+      )
+      .catch(() => "detached" as const);
+
+    const obsResult = await new Promise<
+      "matched" | "occupied" | "detached" | "timeout"
+    >((resolve, reject) => {
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      const onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+      obsPromise.then(
+        (res) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(res);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+
+    if (obsResult === "matched") {
+      return { matched: true };
+    }
+    if (obsResult === "occupied") {
+      const seats = await page.evaluate(readLiveSeats).catch(() => []);
+      const found = seats.find((s) => s.label === label);
+      return { matched: false, seat: found };
+    }
+    if (obsResult === "timeout") {
+      const seats = await page.evaluate(readLiveSeats).catch(() => []);
+      const found = seats.find((s) => s.label === label);
+      return {
+        matched: !!found && found.selected === expectedSelected,
+        seat: found,
+      };
+    }
+    // If detached (e.g. React replaced DOM node on click), fall through to label check.
+  }
+
   while (Date.now() < deadline) {
     signal.throwIfAborted();
     const seats = await page.evaluate(readLiveSeats).catch(() => []);
@@ -1947,7 +3359,7 @@ async function waitForSeatSelectionState(
       return { matched: true, seat: found };
     if (expectedSelected && found.status === "occupied")
       return { matched: false, seat: found };
-    await abortableDelay(40, signal);
+    await abortableDelay(25, signal);
   }
   const seats = await page.evaluate(readLiveSeats).catch(() => []);
   const found = seats.find((s) => s.label === label);
@@ -1984,6 +3396,7 @@ async function rollbackSeats(
         false,
         800,
         signal,
+        seat.token,
       ).catch(() => ({ matched: false }));
       if (res.matched) {
         cleared = true;
@@ -2020,28 +3433,53 @@ async function clickAndVerifySeats(
 
   for (const seat of selected) {
     signal.throwIfAborted();
-    let live = await resolveSeatToken(page, seat.label);
-    if (!live) {
-      const rollbackVerified = await rollbackSeats(page, clickedByBot, signal);
-      return {
-        ok: false,
-        failedLabel: seat.label,
-        stolen: true,
-        rollbackVerified,
-      };
+    let activeToken: string | undefined;
+    // Fast O(1) reuse of the already-tagged [data-ticket-bot-seat] element when still connected,
+    // avoiding a full 300-seat readLiveSeats() DOM scan before every single seat click.
+    if (seat.id) {
+      const quick = await inspectTaggedSeat(page, seat.id);
+      if (quick.found) {
+        if (quick.selected) {
+          labels.push(seat.label);
+          continue;
+        }
+        if (quick.occupied) {
+          const rollbackVerified = await rollbackSeats(page, clickedByBot, signal);
+          return {
+            ok: false,
+            failedLabel: seat.label,
+            stolen: true,
+            rollbackVerified,
+          };
+        }
+        activeToken = seat.id;
+      }
     }
-    if (live.selected) {
-      labels.push(seat.label);
-      continue;
-    }
-    if (live.status === "occupied") {
-      const rollbackVerified = await rollbackSeats(page, clickedByBot, signal);
-      return {
-        ok: false,
-        failedLabel: seat.label,
-        stolen: true,
-        rollbackVerified,
-      };
+    if (!activeToken) {
+      const live = await resolveSeatToken(page, seat.label);
+      if (!live) {
+        const rollbackVerified = await rollbackSeats(page, clickedByBot, signal);
+        return {
+          ok: false,
+          failedLabel: seat.label,
+          stolen: true,
+          rollbackVerified,
+        };
+      }
+      if (live.selected) {
+        labels.push(seat.label);
+        continue;
+      }
+      if (live.status === "occupied") {
+        const rollbackVerified = await rollbackSeats(page, clickedByBot, signal);
+        return {
+          ok: false,
+          failedLabel: seat.label,
+          stolen: true,
+          rollbackVerified,
+        };
+      }
+      activeToken = live.token;
     }
 
     let accepted = false;
@@ -2050,7 +3488,7 @@ async function clickAndVerifySeats(
     for (let attempt = 0; attempt < 2 && !accepted; attempt++) {
       signal.throwIfAborted();
       if (attempt > 0) {
-        live = await resolveSeatToken(page, seat.label);
+        const live = await resolveSeatToken(page, seat.label);
         if (!live || live.status === "occupied") {
           stolen = true;
           break;
@@ -2059,8 +3497,9 @@ async function clickAndVerifySeats(
           accepted = true;
           break;
         }
+        activeToken = live.token;
       }
-      const element = await locateSeatElement(page, live.token);
+      const element = await locateSeatElement(page, activeToken);
       try {
         await element.click({ timeout: 5000 });
       } catch (clickError) {
@@ -2070,11 +3509,12 @@ async function clickAndVerifySeats(
           await dispatchElementClick(element);
         } else {
           // Element may have been disabled or re-rendered mid-click; re-check live DOM.
-          live = await resolveSeatToken(page, seat.label);
+          const live = await resolveSeatToken(page, seat.label);
           if (!live || live.status === "occupied") {
             stolen = true;
             break;
           }
+          activeToken = live.token;
           continue;
         }
       }
@@ -2085,6 +3525,7 @@ async function clickAndVerifySeats(
         true,
         1200,
         signal,
+        activeToken,
       );
       if (check.matched) {
         accepted = true;
@@ -2280,6 +3721,7 @@ export function readLiveSeats() {
     "premium",
     "vip",
     "lounger",
+    "regular-lounger",
     "couple",
     "wheelchair",
     "semi-recliner",

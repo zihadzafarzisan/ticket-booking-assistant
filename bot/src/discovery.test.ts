@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import {
   DiscoveryService,
   eligibleBlocks,
+  matchesPreferredHall,
+  matchesPreferredShowtime,
   progressiveFallbackRows,
 } from "./discovery";
 import {
@@ -774,5 +776,141 @@ describe("standalone discovery", () => {
     // Hall 1 (direct Row E match) must strictly outrank Hall 3 IMAX (Row F fallback only)
     expect(results[0].showtime.id).toBe("show-hall-1");
     expect(results[0].seatBlock.row).toBe("E");
+  });
+
+  it("matches preferredShowtime (24h and 12h AM/PM) and preferredHall (hall number without Hall 1 vs Hall 10 collision, and hall name)", async () => {
+    // 1. validateTask normalizes 12h & 24h showtime inputs
+    expect(
+      validateTask({
+        movieName: "Avengers: Doomsday",
+        targetDate: "2099-12-18",
+        requiredSeats: 2,
+        preferredShowtime: "7:30 PM",
+        preferredHall: "Hall 5 (VIP)",
+      }),
+    ).toMatchObject({
+      preferredShowtime: "19:30",
+      preferredHall: "Hall 5 (VIP)",
+    });
+    expect(
+      validateTask({
+        movieName: "Avengers: Doomsday",
+        targetDate: "2099-12-18",
+        requiredSeats: 2,
+        preferredShowtime: "9:05",
+        preferredHall: "1",
+      }),
+    ).toMatchObject({
+      preferredShowtime: "09:05",
+      preferredHall: "1",
+    });
+
+    // 2. matchesPreferredShowtime handles 24h, seconds, and 12h AM/PM
+    expect(matchesPreferredShowtime("19:30:00", "19:30")).toBe(true);
+    expect(matchesPreferredShowtime("19:30", "7:30 PM")).toBe(true);
+    expect(matchesPreferredShowtime("09:15", "9:15 AM")).toBe(true);
+    expect(matchesPreferredShowtime("14:00", "19:30")).toBe(false);
+
+    // 3. matchesPreferredHall matches by hall number cleanly without colliding Hall 1 with Hall 10
+    const hall1 = { id: "h-1", name: "Hall 1 (2D)" };
+    const hall5Vip = { id: "h-5", name: "Hall 5 (VIP)" };
+    const hall10 = { id: "h-10", name: "Hall 10 (IMAX)" };
+
+    expect(matchesPreferredHall(hall1, "Hall 1")).toBe(true);
+    expect(matchesPreferredHall(hall1, "1")).toBe(true);
+    expect(matchesPreferredHall(hall1, "#1")).toBe(true);
+    expect(matchesPreferredHall(hall1, "Hall No. 1")).toBe(true);
+    expect(matchesPreferredHall(hall10, "Hall 1")).toBe(false);
+    expect(matchesPreferredHall(hall10, "1")).toBe(false);
+    expect(matchesPreferredHall(hall5Vip, "VIP")).toBe(true);
+    expect(matchesPreferredHall(hall5Vip, "5")).toBe(true);
+    expect(matchesPreferredHall(hall10, "imax")).toBe(true);
+    expect(matchesPreferredHall(hall10, "h-10")).toBe(true);
+
+    // 4. End-to-end DiscoveryService filtering by showtime + hall number
+    const makeShow = (id: string, hallName: string, time: string): Showtime => ({
+      id,
+      movie: { id: "m-doomsday", title: "Avengers: Doomsday" },
+      cinema: { id: "star-cineplex", name: "Star Cineplex (Bashundhara City)", location: "Dhaka" },
+      hall: { id: `id-${id}`, name: hallName, screenType: "2d", capacity: 10 },
+      date: "2099-12-18",
+      time,
+      screenType: "2d",
+      price: 900,
+      currency: "BDT",
+      availableSeats: 6,
+      totalSeats: 10,
+      bookingUrl: `https://starcineplex.com/shows/${id}/seats`,
+    });
+    const shows = [
+      makeShow("s1", "Hall 1", "19:30"),
+      makeShow("s10", "Hall 10", "19:30"),
+      makeShow("s5-early", "Hall 5 (VIP)", "13:55"),
+      makeShow("s5-eve", "Hall 5 (VIP)", "19:30"),
+    ];
+    const adapter = {
+      id: "star-cineplex",
+      name: "Star Cineplex",
+      supportedDomains: ["starcineplex.com"],
+      config: { enabled: true, priority: 1, timeout: 5000 },
+      searchMovies: async () => [{ id: "m-doomsday", title: "Avengers: Doomsday" }],
+      getShowtimes: async () => shows,
+      getSeatMap: async (show: Showtime): Promise<SeatMap> => ({
+        cinemaId: "star-cineplex",
+        movieId: "m-doomsday",
+        showtimeId: show.id,
+        hallName: show.hall.name,
+        screenType: "2d",
+        totalSeats: 6,
+        availableSeats: 6,
+        fetchedAt: new Date(),
+        blocks: [],
+        rows: new Map([
+          [
+            "E",
+            [1, 2, 3, 4, 5, 6].map((n) => ({
+              id: `E${n}`,
+              row: "E",
+              number: n,
+              label: `E${n}`,
+              status: "available" as const,
+            })),
+          ],
+        ]),
+      }),
+      selectSeats: async () => ({ success: true }),
+      addToCart: async () => ({ success: true }),
+      checkout: async () => ({ success: true }),
+      canHandleUrl: () => true,
+      validate: () => ({ valid: true, errors: [] }),
+      getStatus: () => ({ healthy: true, message: "ok" }),
+    };
+
+    const discovery = new DiscoveryService(adapter);
+    const hall1Only = await discovery.search(
+      validateTask({
+        movieName: "Avengers: Doomsday",
+        targetDate: "2099-12-18",
+        requiredSeats: 2,
+        source: "live",
+        preferredHall: "1",
+        preferredShowtime: "7:30 PM",
+      }),
+      new AbortController().signal,
+    );
+    expect(hall1Only.map((r) => r.showtime.id)).toEqual(["s1"]);
+
+    const vipEveOnly = await discovery.search(
+      validateTask({
+        movieName: "Avengers: Doomsday",
+        targetDate: "2099-12-18",
+        requiredSeats: 2,
+        source: "live",
+        preferredHall: "VIP",
+        preferredShowtime: "19:30",
+      }),
+      new AbortController().signal,
+    );
+    expect(vipEveOnly.map((r) => r.showtime.id)).toEqual(["s5-eve"]);
   });
 });

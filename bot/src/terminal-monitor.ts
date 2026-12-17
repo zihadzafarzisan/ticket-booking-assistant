@@ -11,6 +11,8 @@ export interface TerminalMonitorOptions {
 
 interface TrackedTask {
   status: BotTask["status"];
+  pageRefreshState?: BotTask["pageRefreshState"];
+  queueStatus?: string;
   checks: number;
   reportedCheck: number;
   dropDetectedAt?: string;
@@ -52,11 +54,11 @@ function summarizeSelection(task: BotTask): string {
   } else {
     parts.push("Branch: Any");
   }
+  if (task.input.preferredShowtime) {
+    parts.push(`Showtime: ${task.input.preferredShowtime}`);
+  }
   if (task.input.preferredHall) {
     parts.push(`Hall: ${task.input.preferredHall}`);
-  }
-  if (task.input.preferredShowtime) {
-    parts.push(`Time: ${task.input.preferredShowtime}`);
   }
   if (task.input.allowedRows.length) {
     parts.push(`Rows: ${task.input.allowedRows.join(", ")}`);
@@ -244,6 +246,8 @@ export class TerminalMonitor {
         const handoff = latestHandoff(task)?.handoff;
         this.tracked.set(task.id, {
           status: task.status,
+          pageRefreshState: task.pageRefreshState,
+          queueStatus: task.queueStatus,
           checks: task.checks,
           reportedCheck: task.status === "scanning" ? Math.max(0, task.checks - 1) : task.checks,
           dropDetectedAt: task.dropDetectedAt,
@@ -301,6 +305,8 @@ export class TerminalMonitor {
     const handoff = latestHandoff(task)?.handoff;
     const state: TrackedTask = {
       status: task.status,
+      pageRefreshState: task.pageRefreshState,
+      queueStatus: task.queueStatus,
       checks: task.checks,
       reportedCheck:
         task.status === "scanning" ? Math.max(0, task.checks - 1) : task.checks,
@@ -350,9 +356,31 @@ export class TerminalMonitor {
       this.line("RESUMED", ANSI.cyan, `${movie} · ${summarizeSelection(task)}`);
     }
 
-    if (task.checks > prev.reportedCheck && task.status !== "scanning") {
+    if (
+      task.pageRefreshState === "in_queue" &&
+      (prev.pageRefreshState !== "in_queue" ||
+        task.queueStatus !== prev.queueStatus)
+    ) {
+      const statusDetail = task.queueStatus
+        ? compactText(task.queueStatus, 110)
+        : "Holding spot without refreshing — seats lock automatically when admitted";
+      this.line(
+        "IN QUEUE",
+        ANSI.brightYellow,
+        `${movie} · ${statusDetail} ${this.paint("(no refresh)", ANSI.dim)}`,
+        { boldTag: true, ring: prev.pageRefreshState !== "in_queue" },
+      );
+    }
+
+    if (
+      task.checks > prev.reportedCheck &&
+      task.status !== "scanning" &&
+      task.pageRefreshState !== "in_queue"
+    ) {
       this.reportCompletedCheck(prev, task);
       prev.reportedCheck = task.checks;
+    } else if (task.pageRefreshState === "in_queue") {
+      prev.reportedCheck = Math.max(prev.reportedCheck, task.checks);
     }
 
     if (task.status === "selecting" && prev.status !== "selecting") {
@@ -434,6 +462,8 @@ export class TerminalMonitor {
     }
 
     prev.status = task.status;
+    prev.pageRefreshState = task.pageRefreshState;
+    prev.queueStatus = task.queueStatus;
     prev.checks = task.checks;
     prev.handoffSignature = handoffSig;
     prev.pageRefreshCount = task.pageRefreshCount ?? 0;

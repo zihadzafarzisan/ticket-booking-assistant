@@ -64,52 +64,64 @@ async function waitForCheckoutHydration(
   const deadline = Date.now() + 2500;
   let settledTicks = 0;
 
-  while (Date.now() < deadline) {
-    signal.throwIfAborted();
-    if (isPaymentGatewayUrl(page.url())) return;
-    if ((await controls.count().catch(() => 0)) > 0) return;
+  // Race Playwright's in-page MutationObserver for gateway controls against
+  // a settled-page check so hydrated buttons click in <2ms of mounting.
+  const controlAppeared = controls
+    .first()
+    .waitFor({ state: "visible", timeout: 2500 })
+    .then(() => true)
+    .catch(() => false);
 
-    const state = await page
-      .evaluate(() => {
-        const hasPassword = Boolean(
-          document.querySelector('input[type="password"]'),
-        );
-        const hasInteractive = Boolean(
-          document.querySelector("button, a[href], input, select"),
-        );
-        const hasSpinner = Boolean(
-          document.querySelector(
-            '[aria-busy="true"], [role="progressbar"], .spinner, .loading',
-          ),
-        );
-        return {
-          readyState: document.readyState,
-          hasPassword,
-          hasInteractive,
-          hasSpinner,
-        };
-      })
-      .catch(() => ({
-        readyState: "loading",
-        hasPassword: false,
-        hasInteractive: false,
-        hasSpinner: false,
-      }));
+  const settleLoop = (async () => {
+    while (Date.now() < deadline) {
+      signal.throwIfAborted();
+      if (isPaymentGatewayUrl(page.url())) return;
+      if ((await controls.count().catch(() => 0)) > 0) return;
 
-    if (state.hasPassword) return;
-    if (
-      state.readyState === "complete" &&
-      state.hasInteractive &&
-      !state.hasSpinner
-    ) {
-      settledTicks++;
-      if (settledTicks >= 2) return;
-    } else {
-      settledTicks = 0;
+      const state = await page
+        .evaluate(() => {
+          const hasPassword = Boolean(
+            document.querySelector('input[type="password"]'),
+          );
+          const hasInteractive = Boolean(
+            document.querySelector("button, a[href], input, select"),
+          );
+          const hasSpinner = Boolean(
+            document.querySelector(
+              '[aria-busy="true"], [role="progressbar"], .spinner, .loading',
+            ),
+          );
+          return {
+            readyState: document.readyState,
+            hasPassword,
+            hasInteractive,
+            hasSpinner,
+          };
+        })
+        .catch(() => ({
+          readyState: "loading",
+          hasPassword: false,
+          hasInteractive: false,
+          hasSpinner: false,
+        }));
+
+      if (state.hasPassword) return;
+      if (
+        state.readyState === "complete" &&
+        state.hasInteractive &&
+        !state.hasSpinner
+      ) {
+        settledTicks++;
+        if (settledTicks >= 2) return;
+      } else {
+        settledTicks = 0;
+      }
+
+      await abortableDelay(150, signal);
     }
+  })();
 
-    await abortableDelay(150, signal);
-  }
+  await Promise.race([controlAppeared, settleLoop]);
 }
 
 export async function openPaymentGateway(
@@ -200,8 +212,13 @@ export async function openPaymentGateway(
     visited.add(key);
     const before = page.url();
     const popup = page
-      .waitForEvent("popup", { timeout: 1500 })
-      .catch(() => undefined);
+      .waitForEvent("popup", { timeout: 5000 })
+      .then((opened) => ({ kind: "popup" as const, page: opened }))
+      .catch(() => ({ kind: "none" as const }));
+    const nav = page
+      .waitForURL((url) => url.href !== before, { timeout: 5000 })
+      .then(() => ({ kind: "nav" as const }))
+      .catch(() => ({ kind: "none" as const }));
     signal.throwIfAborted();
     try {
       await control.click({ timeout: 4000 });
@@ -210,17 +227,18 @@ export async function openPaymentGateway(
       // Never bypass visual occlusion (terms/error/CAPTCHA modals) with synthetic DOM clicks on payment controls.
       break;
     }
-    const opened = await popup;
+    const outcome = await Promise.race([popup, nav]);
     signal.throwIfAborted();
-    if (opened) {
-      page = opened;
+    if (outcome.kind === "popup") {
+      page = outcome.page;
       await page
         .waitForLoadState("domcontentloaded", { timeout: 10_000 })
         .catch(() => {});
-    } else
+    } else if (outcome.kind === "nav") {
       await page
-        .waitForURL((url) => url.href !== before, { timeout: 5000 })
+        .waitForLoadState("domcontentloaded", { timeout: 5000 })
         .catch(() => {});
+    }
     signal.throwIfAborted();
   }
   if (isPaymentGatewayUrl(page.url()))
